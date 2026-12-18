@@ -30,15 +30,15 @@ git -C third_party/contiki-ng submodule update --init --recursive
 ### 1.2 Stack Overview
 
 ```
- Application (UDP/CoAP)                       traffic profiles, metrics logging
+ Application datagram (IPv6/UDP, logical)     traffic profiles, metrics logging
+ SCHC C/D + F/R endpoint  [this project]      src/schc/ (schc.c, schc_net.c)
  ---------------------------------------------------------------------------
- IPv6 / RPL-Lite (non-storing)                os/net/ipv6, os/net/routing/rpl-lite
+ UDP carrier (port 0xF0BA, 1 frame/fragment)  os/net/ipv6 (stock)
+ IPv6 / RPL-Lite (non-storing)                os/net/routing/rpl-lite
+   + per-hop IP hook -> struct schc_tsch_meta (cross-layer, Section 3)
+ 6LoWPAN IPHC (FRAG disabled)                 os/net/ipv6/sicslowpan.c   (stock)
  ---------------------------------------------------------------------------
- Adaptation: 6LoWPAN IPHC + FRAG1/FRAGN       os/net/ipv6/sicslowpan.c   (stock)
-             SCHC C/D + F/R  [this project]   src/schc/                  (new)
-                  |  struct schc_tsch_meta   (cross-layer, Section 3)
-                  v
- Scheduling:  Orchestra | MSF | SCHC-aware SF os/services/orchestra, src/sched/
+ Scheduling:  Orchestra | MSF | SCHC-aware    os/services/orchestra, src/sched/
  ---------------------------------------------------------------------------
  6top / 6P                                    os/net/mac/tsch/sixtop/
  IEEE 802.15.4e TSCH                          os/net/mac/tsch/
@@ -84,9 +84,10 @@ only on explicit application calls (`sf_simple_add_links()`, `sf_simple_remove_l
 operates on slotframe 0 (6TiSCH minimal, length 11), and has no traffic adaptation.
 
 - Phase 1 smoke baseline: `sf-simple` stands in for MSF and is labelled as such.
-- Phase 2+: an RFC 9033-conformant MSF is implemented in `src/sched/msf/`. It includes autonomous
-  cells (SAX hash), negotiated cells adapted on `NumCellsUsed/NumCellsElapsed` with
-  `LIM_NUMCELLSUSED_HIGH/LOW`, and housekeeping relocation. It serves as the reactive baseline.
+- Phase 2: an RFC 9033 MSF is implemented in `src/sched/msf/` (Section 6.2). It includes autonomous
+  cells (SAX hash) and negotiated cells adapted on `NumCellsUsed/NumCellsElapsed` with
+  `LIM_NUMCELLSUSED_HIGH/LOW`. It serves as the reactive baseline. Housekeeping RELOCATE
+  is not implemented.
 
 ### 1.6 Orchestra (`os/services/orchestra/`)
 
@@ -158,34 +159,62 @@ Observations that inform the design:
 
 ### 2.1 Placement
 
-SCHC is implemented as an alternative compression mode inside the 6LoWPAN adaptation
-layer (`SICSLOWPAN_COMPRESSION_SCHC`), selected at build time. It replaces IPHC and RFC 4944
-fragmentation on the output and input paths of `sicslowpan.c`. All other layers are left
-unchanged. SCHC packets carry a dedicated dispatch / page value, following
-the SCHC-over-IEEE 802.15.4 approach, so that SCHC and IPHC frames can be told apart, and so can
-IE-only 6P frames (observation 2).
+*Design as implemented in Phase 2.* The initial plan was a `SICSLOWPAN_COMPRESSION_SCHC` mode
+inside `sicslowpan.c`. That plan was replaced by an end-to-end **SCHC-over-UDP carrier**, so that
+the pinned Contiki-NG tree (`third_party/`) stays unmodified:
+
+- The device builds its logical IPv6/UDP datagram (source = its global address, destination =
+  RPL root). The SCHC endpoint compresses and, if needed, fragments it. Each SCHC packet or
+  fragment travels in one carrier UDP datagram on port `0xF0BA`. IPHC compresses that port to
+  4 bits.
+- Carrier frame = 2-byte **burst header** `[burst_len][burst_idx]` + one SCHC packet,
+  fragment or ACK. The first SCHC byte is always the Rule ID.
+- `SCHC_L2_MTU = 62` SCHC bytes per frame, and 6LoWPAN fragmentation is disabled
+  (`SICSLOWPAN_CONF_FRAG 0`). One SCHC fragment is therefore exactly one 802.15.4 frame on every
+  hop, so `num_frags` equals the number of L2 frames.
+- **Dispatch separation:** SCHC traffic is identified by its UDP port. It never enters the
+  6LoWPAN dispatch space, so it cannot collide with IPHC or with the IE-only 6P frames that
+  stock Contiki-NG passes to `sicslowpan` (observation 2: `unknown dispatch 0x00`).
+- Carrier overhead (MAC header, IPHC, UDP NHC, burst header) is the same for all three
+  schedulers. It therefore does not bias the scheduling comparison. A native 802.15.4 SCHC
+  dispatch remains possible future work.
 
 ### 2.2 Compression / Decompression (C/D)
 
 - **Static context:** a compile-time rule table shared by all nodes
-  (`src/schc/schc-rules.c`). Each rule has a Rule ID and a list of field descriptors
-  (FID, FL, FP, DI, TV, MO, CDA) for IPv6, UDP and, optionally, CoAP.
+  (`src/schc/schc_rules.c`). Each rule has a Rule ID and 14 field descriptors
+  (FID, FL, MO, MO argument, CDA, TV, mapping) for the IPv6 and UDP headers. Direction is
+  implicit (uplink): Dev = source, App = sink.
 - **Rule ID:** fixed-length (8 bit) in the first implementation.
   `rule_id = 0xFF` is reserved for the *no-compression* rule.
 - **Matching:** first-match over the rule table. Supported MOs: `equal`, `ignore`,
   `MSB(x)`, `match-mapping`. Supported CDAs: `not-sent`, `value-sent`, `LSB`,
-  `mapping-sent`, `compute-*` (IPv6 payload length, UDP length/checksum).
+  `mapping-sent`, `compute` (IPv6 payload length, UDP length/checksum) and `DevIID`.
+  `DevIID` derives the IID from the carrier source address. A rule matches only if computed
+  fields can be reproduced exactly (valid lengths and checksum), which keeps C/D lossless.
+- **Rules:** `1` sink-mapped: Dev port `MSB(12)` + 4-bit LSB, App port mapped to
+  {5683, 5684} with a 1-bit index, so the residue is 5 bits. `2` sink-ports: both ports sent,
+  32-bit residue. `0xFF`: no compression.
 - **Output:** the SCHC packet is `Rule ID || compression residue || payload`, with
   `comp_len = bytes(rule_id + residue + payload)`.
 
-Target behaviour: periodic telemetry (UDP to a fixed sink port, link-local or prefix-derived
-addresses) compresses to 2-4 header bytes and fits into a single 802.15.4 frame.
+Measured (unit tests): 16 B telemetry, 64 B IPv6/UDP datagram -> **18 B** SCHC packet, one frame.
+400 B bulk, 448 B datagram -> 402 B SCHC packet -> 9 fragments.
 
 ### 2.3 Fragmentation / Reassembly (F/R)
 
-Fragmentation is applied when `comp_len` exceeds the per-frame SCHC payload budget
-`L2_MTU_SCHC` (127 bytes minus the MAC header/footer and IE overhead, computed at run time
-through the framer, the same way `sicslowpan` does).
+Fragmentation is applied when `comp_len > SCHC_L2_MTU` (62 B). Tiles are 48 B. Header fields:
+RuleID 8 bits, DTag `T=8`. No-ACK uses `N=1`. ACK-on-Error uses `M=2`, `N=3` and
+`WINDOW_SIZE=7` (FCN 6..0, All-1 = 7). The RCS is a CRC32 carried in the All-1 fragment, which
+also carries the last tile. ACK-on-Error ACKs use their own Rule ID (22), because the UDP
+carrier is bidirectional. Formats and state machines are in `src/schc/schc_frag.[ch]`:
+
+- *Receiver:* an All-0 with missing tiles triggers an ACK (ACK-on-Error). On All-1, it checks
+  windows in order, then the RCS. Success gives `C=1`. Otherwise it returns the bitmap of the
+  first incomplete window.
+- *Sender:* on an ACK with `C=0` it retransmits the missing tiles, then re-sends All-1 as the ACK
+  request. On timeout (12 s) it re-sends All-1. It sends a Sender-Abort after
+  `MAX_ACK_REQUESTS = 4` attempts, or when the bitmap is complete but the RCS failed.
 
 | Mode | Use | Parameters |
 |------|-----|------------|
@@ -207,55 +236,56 @@ Derived quantities, all known *before* the first fragment is enqueued:
 
 ### 3.1 Metadata Structure
 
-The SCHC layer fills one metadata record per outgoing datagram, before the first frame is
-handed to `NETSTACK_MAC.send()`.
+Defined in `src/schc/schc_tsch_if.h`:
 
 ```c
-/* src/schc/schc-tsch-meta.h */
 typedef enum {
-  SCHC_FRAG_NONE = 0,        /* compressed, single frame */
-  SCHC_FRAG_NO_ACK,
-  SCHC_FRAG_ACK_ON_ERROR,
-  SCHC_FRAG_ACK_ALWAYS
-} schc_frag_mode_t;
-
-typedef enum {
-  SCHC_URGENCY_BEST_EFFORT = 0,
-  SCHC_URGENCY_NORMAL,
-  SCHC_URGENCY_CRITICAL
-} schc_urgency_t;
+  SCHC_TSCH_EV_SINGLE = 0,  /* compressed datagram fits one frame          */
+  SCHC_TSCH_EV_BURST_START, /* fragmented datagram, before the first frame */
+  SCHC_TSCH_EV_FRAG_TX,     /* origin handed one fragment to the stack     */
+  SCHC_TSCH_EV_HOP_TX,      /* carrier frame leaving this node (any hop)   */
+  SCHC_TSCH_EV_HOP_RX,      /* carrier frame received from a neighbor      */
+  SCHC_TSCH_EV_BURST_END    /* F/R session finished (success or abort)     */
+} schc_tsch_event_t;
 
 struct schc_tsch_meta {
-  linkaddr_t next_hop;           /* MAC destination of all fragments            */
-  uint8_t    rule_id;            /* SCHC Rule ID (0xFF = no compression)        */
-  uint16_t   orig_len;           /* uncompressed IPv6 datagram length (bytes)   */
-  uint16_t   comp_len;           /* SCHC packet length after C/D (bytes)        */
-  uint8_t    num_frags;          /* number of L2 frames (1 = unfragmented)      */
-  uint8_t    frag_mode;          /* schc_frag_mode_t                            */
-  uint8_t    window_size;        /* tiles per window (ACK-on-Error), else 0     */
-  uint8_t    ack_frames;         /* expected reverse-direction ACK frames       */
-  uint8_t    expected_burst_slots; /* TX cells needed incl. ETX margin (Sec. 4.2) */
-  uint8_t    urgency;            /* schc_urgency_t                              */
-  uint16_t   deadline_slots;     /* relative deadline in timeslots (0 = none)   */
-  uint64_t   asn_created;        /* ASN at creation (for deadline tracking)     */
+  linkaddr_t peer_addr;            /* L2 next hop (TX) or previous hop (RX)     */
+  uint8_t    event;                /* schc_tsch_event_t                         */
+  uint8_t    rule_id;              /* C/D rule (origin) or F/R rule (per hop)   */
+  uint16_t   orig_len;             /* uncompressed IPv6 datagram length         */
+  uint16_t   comp_len;             /* SCHC packet length after C/D              */
+  uint8_t    num_frags;            /* frames in this burst (1 = unfragmented)   */
+  uint8_t    frag_index;           /* index of this frame within the burst      */
+  uint8_t    is_last_frag;         /* 1 if this is the last frame of the burst  */
+  uint8_t    frag_mode;            /* NONE / NO_ACK / ACK_ON_ERROR              */
+  uint8_t    window_size;          /* tiles per window (ACK-on-Error), else 0   */
+  uint8_t    ack_frames;           /* expected reverse-direction ACK frames     */
+  uint8_t    expected_burst_slots; /* ceil(n * ETX) + ack_frames                */
+  uint8_t    urgency;              /* BEST_EFFORT / NORMAL / CRITICAL           */
+  uint8_t    success;              /* BURST_END only                            */
+  uint16_t   deadline_slots;       /* relative deadline in timeslots (0 = none) */
+  uint64_t   asn_created;          /* ASN at notification (Contiki builds)      */
 };
+
+void schc_tsch_register(schc_tsch_handler_t handler);  /* single consumer */
+void schc_tsch_notify(const struct schc_tsch_meta *meta);
 ```
 
 ### 3.2 Delivery Path
 
-1. `sicslowpan.c output()` (SCHC mode) computes C/D and F/R, fills `struct schc_tsch_meta`,
-   and calls `schc_tsch_notify(&meta)` **before** enqueuing the first fragment.
-2. `schc_tsch_notify()` is a weak hook, a no-op for MSF and Orchestra. The SCHC-aware
-   scheduling function implements it and makes its allocation decision (Section 4).
-3. Every fragment is tagged with `PACKETBUF_ATTR_SCHC_BURST_ID` (new packetbuf attribute)
-   so that `TSCH_CALLBACK_PACKET_READY` can map fragments of the same burst to the temporary
-   burst cells. This is the same mechanism Orchestra uses through `select_packet`.
-4. Fragment completion is reported through the MAC `sent` callback. After the last fragment
-   (No-ACK), or after the final window ACK (ACK-on-Error), `schc_tsch_burst_done(burst_id)`
-   triggers deallocation.
-
-Metadata for single-frame compressed packets is also passed on, so that the scheduler can
-keep them out of its traffic estimator (Section 4.4).
+1. **Origin (SCHC endpoint, `schc.c`).** Before the first frame it emits `SINGLE`, with sizes
+   and next hop, or `BURST_START`, with `num_frags`, mode, window, `ack_frames` and
+   `expected_burst_slots`. It then emits one `FRAG_TX` per handed-down frame
+   (`is_last_frag` set on the last one) and `BURST_END` when an F/R session finishes.
+2. **Every hop (`schc_net.c`).** A `netstack_ip_packet_processor` inspects each carrier datagram
+   that leaves or enters the node (origin, relay or sink). It turns the burst header into a
+   `HOP_TX` record (peer = L2 next hop, from `tcpip_output`) or a `HOP_RX` record (peer =
+   `PACKETBUF_ADDR_SENDER`). This lets relays act on bursts they only forward, with no
+   per-packet packetbuf attribute and no change to Contiki-NG.
+3. The registered consumer (`schc_aware.c`) allocates cells on `HOP_TX`/`HOP_RX` and only
+   records the origin-level events. Orchestra and MSF builds register no consumer.
+4. Unit test `[4]` in `tests/unit/test_schc.c` checks the origin event sequence
+   (`BURST_START` -> 9 x `FRAG_TX` with a single `is_last_frag` -> `BURST_END(success)`).
 
 ---
 
@@ -267,7 +297,7 @@ keep them out of its traffic estimator (Section 4.4).
 |--------|----------------|-----------|-----------------------|
 | Trigger | Reactive: cell usage over `MAX_NUM_CELLS` elapsed cells | None (static rules) | Proactive: per-datagram SCHC metadata |
 | Granularity | Per neighbor, cell-by-cell 6P ADD/DELETE | Per neighbor, one cell per unicast slotframe | Per burst (fragment train) plus steady-state base cells |
-| Fragment bursts | Seen only after queue build-up | Serialized in 1 cell / 17 slots | Reserved before the first fragment |
+| Fragment bursts | Seen only after queue build-up | Serialized in 1 cell / 17 slots | Ephemeral cells from the first fragment on, at every hop |
 | Small compressed packets | Raise the usage estimate | — | Excluded from burst provisioning |
 
 ### 4.2 Demand Estimation
@@ -284,32 +314,42 @@ burst_slots = max(0, tx_needed - avail)           // = m.expected_burst_slots
 `H` is the scheduling horizon: `m.deadline_slots` when set, otherwise one unicast
 slotframe length.
 
+Phase 2 implementation: `expected_burst_slots = ceil(remaining * ETX) + ack_frames`, from
+link-stats ETX. The cell count per hop is bounded by this value, by `remaining - 1` and by
+`K_MAX` (Section 4.3). The `avail` term (existing base cells within `H`) is not yet subtracted.
+
 ### 4.3 Burst-Aware Temporary Allocation
 
-A dedicated **burst slotframe** (handle 3, length `L_B`, a prime such as 23) carries temporary
-cells. Cells are computed autonomously on both sides, with no 6P round trip on the critical path
+A dedicated **burst slotframe** (handle 2, length `L_B = 23`) carries the ephemeral cells.
+They are computed autonomously on both sides, with no 6P round trip on the critical path
 (observation 1 in Section 1.9):
 
-- Sender and receiver derive `k = burst_slots` timeslots from
-  `hash(sender, receiver, burst_seq)` (SAX hash as in MSF autonomous cells), with
-  contiguous-first placement to minimise inter-fragment gaps.
-- The burst announcement (`burst_seq`, `k`) is piggybacked in the first fragment, as a
-  header IE or a SCHC residue extension. The receiver installs matching RX cells when it
-  receives it. Later fragments use the cells right away.
-- If `m.urgency == CRITICAL` and `k` exceeds the autonomous budget `K_max`, the scheduler
-  falls back to a 6P ADD with `cell_options = TX` and a lifetime set in the 6P metadata field.
+- **Placement:** `k = min(remaining - 1, expected_burst_slots - 1, K_MAX = 4)` contiguous
+  timeslots starting at `base = mix(SAX(tx EUI-64 || rx EUI-64)) mod L_B`, with channel offset
+  `1 + h mod 3` (0 is left to the minimal cell). The first frame of a burst travels on the base
+  schedule.
+- **Burst announcement:** the burst header `[burst_len][burst_idx]` in every carrier frame.
+  The receiver installs its RX cells when it receives the first fragment (`HOP_RX`).
+- **Sender activation:** the sender plans its TX cells at `HOP_TX`. It installs them only once
+  the link-layer ACK counter towards the peer increases (link-stats, polled every 20 ms), that is,
+  once the receiver is known to listen. Measured wait in the Phase 2 smoke run: mean 445 ms,
+  max 960 ms.
+- Only one link per timeslot is possible. An occupied slot (for example a relay's own RX cells
+  from a child) is skipped on that side only.
+- The CRITICAL-urgency fallback to 6P ADD is not implemented (Section 8).
 
 ### 4.4 Deallocation and Anti-Inflation
 
-- **Fast release:** burst cells are removed on `schc_tsch_burst_done()`, or after
-  `T_idle = 2 x L_B` slots without traffic, or when `asn_created + deadline_slots` has
-  passed. Orphaned cells (observed with sf-simple) are thus bounded by `T_idle`.
-- **Single-frame compressed packets** (`num_frags == 1`) never cause burst cells. They use
-  the base cells, which come from the minimal/autonomous schedule. They are counted in a
-  separate EWMA, so periodic telemetry does not inflate the negotiated cell count the way
-  MSF's `NumCellsUsed` does.
-- **Hysteresis:** the base allocation grows only when the single-frame EWMA load exceeds
-  `LIM_HIGH` for `N_up` consecutive slotframes, and shrinks below `LIM_LOW`.
+- **RX release:** on the last fragment (`is_last_frag`), after `SA_RX_IDLE = 1 s` without
+  traffic, or after a lifetime of 8 s.
+- **TX release:** as soon as the last fragment has left the FIFO neighbor queue. Packets
+  queued behind it are counted through MSF's `PACKET_READY` hook. This rule is needed because
+  the receiver frees its RX cells on the last fragment. In the first Phase 2 run, a telemetry
+  frame queued behind a burst was sent on a TX cell the receiver had already freed, and was
+  dropped after 8 attempts.
+- **Single-frame compressed packets** (`num_frags == 1`) never cause burst cells. Every burst
+  frame is subtracted from MSF's `NumCellsUsed` (`msf_exclude_tx()`), so only single-frame
+  traffic drives the negotiated base allocation.
 
 ---
 
@@ -359,18 +399,103 @@ An IPHC-only Orchestra run is kept as a stock reference.
 
 ---
 
-## 6. Threats to Validity
+## 6. Phase 2 Implementation and Smoke Validation
+
+### 6.1 Source Layout
+
+| Path | Content |
+|------|---------|
+| `src/schc/schc_conf.h` | Rule IDs, MTU/tile sizes, F/R parameters, host/Contiki portability |
+| `src/schc/schc_bitbuf.[ch]` | MSB-first bit buffer, CRC32 (RCS) |
+| `src/schc/schc_rules.[ch]` | Static context: field descriptors and rules 1, 2 |
+| `src/schc/schc_comp.[ch]` | C/D for IPv6/UDP, datagram builder, UDP checksum |
+| `src/schc/schc_frag.[ch]` | No-ACK and ACK-on-Error sender/receiver state machines |
+| `src/schc/schc_tsch_if.[ch]` | `struct schc_tsch_meta`, `schc_tsch_notify()` |
+| `src/schc/schc.[ch]` | Platform-independent SCHC endpoint (C/D + F/R + metadata) |
+| `src/schc/schc_net.[ch]` | Contiki-NG binding: UDP carrier, ACK-on-Error timer, per-hop IP hook |
+| `src/sched/msf/msf.[ch]` | RFC 9033 MSF (6P SF, SFID 0) |
+| `src/sched/schc-aware/schc_aware.[ch]` | SCHC-aware ephemeral burst cells on top of MSF |
+| `tests/unit/` | Host unit tests (ASan/UBSan, `-Werror`) |
+| `simulations/phase2_smoke/` | 3-scheduler Cooja smoke scenario |
+| `analysis/parse_sim_log.py` | Metric extraction and comparison table |
+
+All modules in `src/schc/` except `schc_net.c` compile on the host. The host unit tests
+(`make -C tests/unit`) cover C/D round trips, No-ACK with and without loss, ACK-on-Error with
+lost tiles, a lost All-0 and a lost All-1 plus abort, and the metadata emission:
+**34/34 checks pass**.
+
+### 6.2 MSF Implementation Notes
+
+- Slotframe 0 is the RFC 8180 minimal cell (length 31). Slotframe 1 is MSF (length 101).
+  AutoRxCell is at `1 + SAX(EUI-64) mod 100`, with channel offset `(SAX >> 8) mod 16`.
+  AutoTxCell is TX|SHARED, permanent towards the parent and on demand otherwise. On-demand
+  cells are installed in `TSCH_CALLBACK_PACKET_READY` and removed once the neighbor queue drains.
+- Negotiated cells: one ADD after joining, then ADD/DELETE whenever `NumCellsElapsed >=
+  MAX_NUM_CELLS`. `NumCellsUsed` counts L2 transmission attempts to the parent, capped by
+  elapsed cells. Candidate list: 5 random free cells. The responder installs its RX cell only
+  after the 6P response is ACKed at L2.
+- **Orphan prevention:** a 6P timeout, `RC_ERR_SEQNUM` or a schedule inconsistency triggers a
+  CLEAR at the next housekeeping period. Negotiated RX cells whose child stays silent for
+  90 periods are garbage-collected.
+- Two Contiki-NG integration findings:
+  1. `SIXTOP_MAX_TRANSACTIONS` defaults to **1** per node. A parent with several children then
+     fails with `sixp_trans_alloc() ... lack of memory`. Set to 6.
+  2. `link_stats.cnt_total` is refreshed only on the link-stats freshness period. Current
+     counters are `cnt_total + cnt_current`. Without this fix `NumCellsUsed` stayed at 0, and
+     relays overflowed their queues (15/16).
+- The smoke configuration uses `MAX_NUM_CELLS = 32` (RFC default 100) to show adaptation
+  within 300 s.
+
+### 6.3 Phase 2 Smoke Results
+
+Scenario `simulations/phase2_smoke/`: 1 root/sink + 5 senders, 2-hop UDGM (lossless), 300 s,
+seed 123456. Traffic is 16 B telemetry every 10 s plus 400 B bulk every 60 s (9 SCHC fragments;
+odd node IDs use ACK-on-Error, even node IDs use No-ACK). Duty cycle is the mean over non-root
+nodes, counting only energest periods after the node joined. The table comes from
+`analysis/parse_sim_log.py`; an independent log review (`agy`) agreed.
+
+| Metric | Orchestra | MSF | SCHC-aware |
+|--------|-----------|-----|------------|
+| Telemetry PDR | 1.00 | 1.00 | 1.00 |
+| Telemetry latency, mean (ms) | 189 | 1373 | 718 |
+| Bulk PDR (SCHC reassembly) | 1.00 | 1.00 | 1.00 |
+| Bulk latency, mean / p95 (ms) | 1657 / 2041 | 6472 / 8869 | 1271 / 1795 |
+| No-ACK / ACK-on-Error reassembly | 1.00 / 1.00 | 1.00 / 1.00 | 1.00 / 1.00 |
+| Radio duty cycle Tx+Rx (‰) | 28.9 | 15.2 | 15.3 |
+| Cells per non-root node (last dump) | 6.8 | 4.6 | 4.6 (+0 burst cells at rest) |
+| Ephemeral allocations (TX / RX) | — | — | 27 / 27, all released (`done` / `last`) |
+
+Reading: SCHC-aware keeps MSF's energy level. Its duty cycle is 47 % below Orchestra. It cuts
+bulk latency by 80 % against MSF and by 23 % against Orchestra, and halves telemetry latency
+against MSF, because bursts no longer occupy the base cells. Orchestra keeps the lowest
+telemetry latency, thanks to its dedicated per-neighbor unicast slotframe (length 17). This
+single-seed, lossless smoke run only validates the implementation. Statistical claims are
+deferred to Phase 3.
+
+## 7. Threats to Validity
 
 - Cooja native motes give no CPU/LPM energy breakdown, so energy is reported as radio time only.
 - UDGM is an idealised channel. Results are checked against lossy UDGM settings.
 - Per-slot TSCH logging adds CPU time on the motes. It does not change slot timing in Cooja native,
   but is disabled for timing-sensitive hardware runs.
-- The MSF baseline is a project implementation. Conformance to RFC 9033 is checked with
-  dedicated unit scenarios.
+- The MSF baseline is a project implementation. Its behaviour (one negotiated cell after
+  joining, usage-driven ADD/DELETE, CLEAR on timeout) is checked through the 6P events in the
+  Cooja logs. It has not been formally conformance-tested against RFC 9033. Phase 3 also reports
+  MSF with the RFC default `MAX_NUM_CELLS = 100`.
+- SCHC runs end-to-end over a UDP carrier, not as a native 802.15.4 dispatch (Section 2.1).
+  The carrier overhead is the same for all schedulers, but absolute frame sizes are larger
+  than with link-layer SCHC.
 
-## 7. Open Questions
+## 8. Open Questions and Phase 3 Items
 
-- Burst announcement encoding: header IE vs. SCHC residue extension.
-- Choice of `L_B`, `K_max` and the burst slotframe's priority relative to Orchestra/MSF
+- Choice of `L_B` and `K_max`, and the burst slotframe's priority relative to the MSF
   slotframes.
+- **Relay slot contention** (found in the Phase 2 log review): on relay node 2, RX cells
+  from child 4 (ts 10-13) overlapped TX cells towards the root (ts 11-14). Only 1/4 TX cells
+  could be installed. Candidates: separate RX/TX burst slotframes, or collision-aware offsets.
+- ACK-on-Error retransmissions were not triggered on lossless UDGM. They are covered by the
+  unit tests and are to be measured with `success_ratio_rx < 1` in Phase 3.
+- CRITICAL-urgency 6P fallback and MSF RELOCATE are not implemented.
+- Join time varies between runs (Orchestra node 6 joined at 210 s). Phase 3 uses 30 min runs,
+  a warm-up exclusion and 10 seeds.
 - Interaction of temporary burst cells with RPL parent switches during a fragment train.

@@ -69,20 +69,31 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 #   (if ensurepip is unavailable: python3 -m venv --without-pip .venv &&
 #    python3 -m pip --python .venv/bin/python install -r requirements.txt)
 
-# Baseline smoke simulations (Orchestra and 6P/sf-simple), headless Cooja
+# Phase 1 baseline smoke simulations (Orchestra and 6P/sf-simple), headless Cooja
 simulations/baseline_smoke/run_smoke.sh
 .venv/bin/python analysis/parse_smoke_log.py logs/smoke_orchestra.log
+
+# Phase 2: SCHC host unit tests, then the 3-scheduler smoke test
+make -C tests/unit
+simulations/phase2_smoke/run_phase2.sh
+.venv/bin/python analysis/parse_sim_log.py logs/phase2_*.log --table
 ```
 
 Contiki-NG does not ship RFC 9033 MSF or SCHC. Section 1 of
 [`docs/architecture.md`](docs/architecture.md) maps the in-tree TSCH, 6top, Orchestra,
-6LoWPAN and ENERGEST hooks used by this project.
+6LoWPAN and ENERGEST hooks used by this project. Section 6 describes the implementation
+of the SCHC layer, MSF and the SCHC-aware scheduler.
 
 ## 6. Repository Layout
 
 ```
 schc-aware-tsch/
-├── src/            # Contiki-NG SCHC-aware scheduling function and application sources
+├── src/
+│   ├── schc/       # RFC 8724 SCHC: C/D, No-ACK / ACK-on-Error F/R, SCHC-TSCH interface
+│   └── sched/
+│       ├── msf/        # RFC 9033 MSF (6P scheduling function)
+│       └── schc-aware/ # Proposed SCHC-aware ephemeral burst-cell scheduler
+├── tests/unit/     # Host unit tests of the SCHC layer
 ├── simulations/    # Cooja .csc scenarios and automation scripts
 ├── analysis/       # Python scripts for metric extraction and plotting
 ├── requirements.txt # Pinned Python analysis dependencies
@@ -96,7 +107,9 @@ schc-aware-tsch/
 - [x] Phase 0: Isolated project skeleton, tooling and documentation.
 - [x] Phase 1: Pinned Contiki-NG/Cooja toolchain, source mapping, baseline smoke
   simulations (Orchestra, 6P/sf-simple) and architecture design.
-- [ ] Phase 2+: Implementation, simulation campaigns and analysis.
+- [x] Phase 2: SCHC layer, RFC 9033 MSF, SCHC-aware scheduler, unit tests (34/34) and
+  3-scheduler Cooja smoke validation. Results are in `docs/architecture.md`, Section 6.3.
+- [ ] Phase 3: Multi-seed experiment matrix and statistical analysis.
 
 ## 8. References
 
