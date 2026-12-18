@@ -49,25 +49,56 @@ allocates cells.
 - **Latency:** End-to-end delay of each application datagram, including fragmentation and reassembly.
 - **Cell Utilization:** Ratio of used to allocated scheduled cells. Also 6P signaling overhead where applicable.
 
-## 5. Repository Layout
+## 5. Setup and Reproducibility
+
+| Component | Pinned version |
+|-----------|----------------|
+| Contiki-NG | `b6492b297e14e47917571023c278bf1c2e39e133` |
+| Cooja | submodule `fabff3ee41eeeb6f3de7bd11f7c9cdf0a7d7dfc4` (headless, `--no-gui`) |
+| Python | 3.12, packages pinned in `requirements.txt` |
+
+```bash
+# Isolated Contiki-NG checkout (not tracked by git)
+git clone --recursive https://github.com/contiki-ng/contiki-ng.git third_party/contiki-ng
+git -C third_party/contiki-ng checkout b6492b297e14e47917571023c278bf1c2e39e133
+git -C third_party/contiki-ng submodule update --init --recursive
+(cd third_party/contiki-ng/tools/cooja && ./gradlew jar)
+
+# Python analysis environment
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+#   (if ensurepip is unavailable: python3 -m venv --without-pip .venv &&
+#    python3 -m pip --python .venv/bin/python install -r requirements.txt)
+
+# Baseline smoke simulations (Orchestra and 6P/sf-simple), headless Cooja
+simulations/baseline_smoke/run_smoke.sh
+.venv/bin/python analysis/parse_smoke_log.py logs/smoke_orchestra.log
+```
+
+Contiki-NG does not ship RFC 9033 MSF or SCHC. Section 1 of
+[`docs/architecture.md`](docs/architecture.md) maps the in-tree TSCH, 6top, Orchestra,
+6LoWPAN and ENERGEST hooks used by this project.
+
+## 6. Repository Layout
 
 ```
 schc-aware-tsch/
 ├── src/            # Contiki-NG SCHC-aware scheduling function and application sources
 ├── simulations/    # Cooja .csc scenarios and automation scripts
 ├── analysis/       # Python scripts for metric extraction and plotting
+├── requirements.txt # Pinned Python analysis dependencies
 ├── docs/           # Architecture and experiment design documents
 ├── third_party/    # Isolated Contiki-NG checkout (local only, not tracked)
 └── logs/           # Build, simulation and trace outputs (local only, not tracked)
 ```
 
-## 6. Status
+## 7. Status
 
 - [x] Phase 0: Isolated project skeleton, tooling and documentation.
-- [ ] Phase 1: Architecture design and Contiki-NG toolchain setup.
+- [x] Phase 1: Pinned Contiki-NG/Cooja toolchain, source mapping, baseline smoke
+  simulations (Orchestra, 6P/sf-simple) and architecture design.
 - [ ] Phase 2+: Implementation, simulation campaigns and analysis.
 
-## 7. References
+## 8. References
 
 - RFC 8180: Minimal IPv6 over the TSCH Mode of IEEE 802.15.4e (6TiSCH) Configuration
 - RFC 8480: 6TiSCH Operation Sublayer (6top) Protocol (6P)
