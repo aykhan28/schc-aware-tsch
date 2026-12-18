@@ -1,0 +1,77 @@
+# schc-aware-tsch
+
+**SCHC-Aware Cell Allocation for TSCH Scheduling Optimization in 6TiSCH Networks**
+
+An experimental study, implemented on Contiki-NG and evaluated in the Cooja simulator,
+of a TSCH cell-allocation strategy that is aware of Static Context Header Compression
+and Fragmentation (SCHC, RFC 8724 / RFC 8824). Its performance is compared against
+the 6TiSCH Minimal Scheduling Function (MSF, RFC 9033) and the autonomous Orchestra scheduler.
+
+---
+
+## 1. Overview
+
+In 6TiSCH networks, IEEE 802.15.4 Time-Slotted Channel Hopping (TSCH) provides
+deterministic, energy-efficient medium access, while the 6TiSCH Operation Sublayer (6top)
+and scheduling functions decide *how many* cells each link receives and *where* they are
+placed in the slotframe. Conventional schedulers (MSF, Orchestra) are agnostic of the
+upper-layer header compression state. They provision cells from observed queue or cell
+usage, or from a static mapping of node identifiers.
+
+SCHC compresses IPv6/UDP/CoAP headers to a short rule ID plus residue. When a packet
+cannot be compressed (no matching rule), or is too large, it is fragmented. This changes the number of
+frames (and therefore TSCH cells) needed per application datagram. This project
+investigates a scheduler that uses SCHC compression and fragmentation information when it
+allocates cells.
+
+## 2. Motivation
+
+- **Frame-count variability:** The number of link-layer frames per datagram depends on the
+  SCHC rule match (compressed vs. uncompressed) and fragmentation mode
+  (No-ACK / ACK-on-Error / ACK-Always).
+- **Over- and under-provisioning:** Traffic-agnostic schedulers either waste energy on idle
+  cells or suffer queue build-up and fragment loss when bursts of SCHC fragments occur.
+- **Cross-layer opportunity:** Exposing the SCHC rule and fragment count to the scheduling function enables
+  proactive, right-sized cell reservation (e.g. contiguous cells for fragment trains).
+
+## 3. Baselines
+
+| Scheduler | Type | Description |
+|-----------|------|-------------|
+| **MSF** (RFC 9033) | Distributed, negotiated (6P) | Adapts the number of negotiated cells to measured cell usage. |
+| **Orchestra** | Autonomous | Builds slotframes from rules (EB, broadcast/default, unicast) derived from node and neighbor identifiers. |
+| **SCHC-aware (proposed)** | Cross-layer | Sizes and places cells from SCHC compression/fragmentation state. |
+
+## 4. Evaluation Metrics
+
+- **Energy:** Radio and CPU consumption from Contiki-NG ENERGEST (TX/RX/CPU/LPM), radio duty cycle.
+- **PDR:** End-to-end Packet Delivery Ratio at the application layer (after SCHC reassembly).
+- **Latency:** End-to-end delay of each application datagram, including fragmentation and reassembly.
+- **Cell Utilization:** Ratio of used to allocated scheduled cells. Also 6P signaling overhead where applicable.
+
+## 5. Repository Layout
+
+```
+schc-aware-tsch/
+├── src/            # Contiki-NG SCHC-aware scheduling function and application sources
+├── simulations/    # Cooja .csc scenarios and automation scripts
+├── analysis/       # Python scripts for metric extraction and plotting
+├── docs/           # Architecture and experiment design documents
+├── third_party/    # Isolated Contiki-NG checkout (local only, not tracked)
+└── logs/           # Build, simulation and trace outputs (local only, not tracked)
+```
+
+## 6. Status
+
+- [x] Phase 0: Isolated project skeleton, tooling and documentation.
+- [ ] Phase 1: Architecture design and Contiki-NG toolchain setup.
+- [ ] Phase 2+: Implementation, simulation campaigns and analysis.
+
+## 7. References
+
+- RFC 8180: Minimal IPv6 over the TSCH Mode of IEEE 802.15.4e (6TiSCH) Configuration
+- RFC 8480: 6TiSCH Operation Sublayer (6top) Protocol (6P)
+- RFC 8724: SCHC: Generic Framework for Static Context Header Compression and Fragmentation
+- RFC 8824: Static Context Header Compression (SCHC) for CoAP
+- RFC 9033: 6TiSCH Minimal Scheduling Function (MSF)
+- S. Duquennoy et al., "Orchestra: Robust Mesh Networks Through Autonomously Scheduled TSCH," ACM SenSys 2015.

@@ -1,0 +1,19 @@
+# --- Local-only agent configuration (never committed) ---
+CLAUDE.md
+.claude/
+
+# --- Build, simulation and trace outputs ---
+logs/
+build/
+*.log
+*.o
+*.cooja
+*.pcap
+
+# --- Isolated third-party dependencies (cloned locally, e.g. Contiki-NG) ---
+third_party/
+
+# --- Python environment and caches ---
+.venv/
+__pycache__/
+*.pyc
