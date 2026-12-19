@@ -1,6 +1,8 @@
 #include "schc_aware.h"
 #include "schc_tsch_if.h"
 #include "msf.h"
+#include "sa_cells.h"
+#include "schc_net.h"
 #include "net/mac/tsch/tsch.h"
 #include "net/link-stats.h"
 #include "sys/log.h"
@@ -20,9 +22,11 @@ struct sa_entry {
   uint8_t last_enqueued;   /* TX: last fragment of the burst handed down */
   uint8_t await_last;      /* TX: last fragment not yet in the TSCH queue */
   uint8_t behind;          /* TX: packets queued behind the last fragment */
+  uint8_t cls;             /* slot class (parity) */
   uint8_t k;               /* planned cells */
   uint8_t n_ts;            /* installed cells */
   linkaddr_t peer;
+  uint16_t plan[SA_K_MAX];
   uint16_t ts[SA_K_MAX];
   uint16_t ch;
   uint16_t base;
@@ -65,32 +69,35 @@ acked(const linkaddr_t *a)
          (uint16_t)(ls->cnt_total.num_packets_acked + ls->cnt_current.num_packets_acked) : 0;
 }
 /*---------------------------------------------------------------------------*/
-/* 32-bit finalizer: spreads SAX values of similar EUI-64 pairs. */
-static uint16_t
-mix(uint32_t x)
-{
-  x ^= x >> 16;
-  x *= 0x7feb352dU;
-  x ^= x >> 15;
-  x *= 0x846ca68bU;
-  x ^= x >> 16;
-  return (uint16_t)x;
-}
-/*---------------------------------------------------------------------------*/
-/* Shared deterministic placement: both ends hash (tx, rx) EUI-64s. */
-static void
+static uint8_t
 place(struct sa_entry *e)
 {
-  uint8_t buf[2 * LINKADDR_SIZE];
   const linkaddr_t *tx = e->role == ROLE_TX ? &linkaddr_node_addr : &e->peer;
   const linkaddr_t *rx = e->role == ROLE_TX ? &e->peer : &linkaddr_node_addr;
-  uint16_t h;
+  struct sa_placement p;
 
-  memcpy(buf, tx->u8, LINKADDR_SIZE);
-  memcpy(&buf[LINKADDR_SIZE], rx->u8, LINKADDR_SIZE);
-  h = mix(msf_sax(buf, sizeof(buf)));
-  e->base = (uint16_t)(h % SA_SLOTFRAME_LENGTH);
-  e->ch = (uint16_t)(1 + (h >> 8) % SA_NUM_CH);
+  e->k = sa_cells_place(tx->u8, rx->u8, LINKADDR_SIZE, e->cls, e->k,
+                        SA_SLOTFRAME_LENGTH, SA_NUM_CH, &p, e->plan);
+  e->base = p.base;
+  e->ch = p.ch;
+  return e->k;
+}
+/*---------------------------------------------------------------------------*/
+/* Another allocation of the same role already holds this cell. RX cells are
+ * shared between children, TX cells are not. */
+static uint8_t
+rx_slot_shared(const struct sa_entry *e, uint16_t ts)
+{
+  uint8_t i, j;
+
+  for(i = 0; i < SA_MAX_RX_PEERS; i++) {
+    for(j = 0; rx_tab[i].used && &rx_tab[i] != e && j < rx_tab[i].n_ts; j++) {
+      if(rx_tab[i].ts[j] == ts) {
+        return 1;
+      }
+    }
+  }
+  return 0;
 }
 /*---------------------------------------------------------------------------*/
 static void
@@ -104,12 +111,20 @@ install(struct sa_entry *e)
     return;
   }
   for(j = 0; j < e->k; j++) {
-    uint16_t ts = (uint16_t)((e->base + j) % SA_SLOTFRAME_LENGTH);
-    /* One link per timeslot: an occupied slot is skipped on this side only;
-     * the peer's frame then simply falls back to another cell. */
-    if(tsch_schedule_get_link_by_timeslot(sf, ts) == NULL &&
-       tsch_schedule_add_link(sf, e->role == ROLE_TX ? LINK_OPTION_TX : LINK_OPTION_RX,
-                              LINK_TYPE_NORMAL, &e->peer, ts, e->ch, 0) != NULL) {
+    uint16_t ts = e->plan[j];
+    struct tsch_link *l = tsch_schedule_get_link_by_timeslot(sf, ts);
+
+    if(l != NULL && e->role == ROLE_RX && rx_slot_shared(e, ts)) {
+      e->ts[e->n_ts++] = ts;       /* same channel offset: one RX cell serves both */
+    } else if(l != NULL) {
+      if(((l->link_options & LINK_OPTION_TX) != 0) != (e->role == ROLE_TX)) {
+        /* Must not happen: RX and TX bursts use disjoint slot classes. */
+        LOG_WARN("SA CONFLICT role=%s peer=%u ts=%u\n",
+                 e->role == ROLE_TX ? "tx" : "rx", ID(&e->peer), ts);
+      }
+    } else if(tsch_schedule_add_link(sf, e->role == ROLE_TX ?
+                                     LINK_OPTION_TX | LINK_OPTION_SHARED : LINK_OPTION_RX,
+                                     LINK_TYPE_NORMAL, &e->peer, ts, e->ch, 0) != NULL) {
       e->ts[e->n_ts++] = ts;
     }
   }
@@ -127,7 +142,9 @@ release(struct sa_entry *e, const char *reason)
 
   if(sf != NULL) {
     for(j = 0; j < e->n_ts; j++) {
-      tsch_schedule_remove_link_by_offsets(sf, e->ts[j], e->ch);
+      if(e->role == ROLE_TX || !rx_slot_shared(e, e->ts[j])) {
+        tsch_schedule_remove_link_by_offsets(sf, e->ts[j], e->ch);
+      }
     }
   }
   used = e->role == ROLE_TX ? (uint16_t)(acked(&e->peer) - e->ack_base) : e->frames;
@@ -182,6 +199,9 @@ poll(void *ptr)
     if(!e->used) {
       continue;
     }
+    if(e->await_last && now - e->t_last > CLOCK_SECOND / 10) {
+      e->await_last = 0;           /* the last fragment was not accepted */
+    }
     if(e->last_enqueued && !e->await_last) {
       /* The receiver frees its RX cells on the last fragment, so the TX
        * cells must go as soon as that fragment has left the (FIFO) queue:
@@ -204,6 +224,15 @@ poll(void *ptr)
         continue;
       }
     } else {
+      /* Repeated failures: the receiver does not listen on these cells (it
+       * timed out or could not install them). Fall back to base cells before
+       * the MAC drops the frame. */
+      struct tsch_neighbor *n = tsch_queue_get_nbr(&e->peer);
+      struct tsch_packet *head = n != NULL ? tsch_queue_get_packet_for_nbr(n, NULL) : NULL;
+      if(head != NULL && head->transmissions >= SA_DEAF_LIMIT) {
+        release(e, "deaf");
+        continue;
+      }
       if(now - e->t_alloc > SA_MAX_LIFETIME) {
         release(e, "lifetime");
         continue;
@@ -247,28 +276,52 @@ plan_cells(const struct schc_tsch_meta *m)
   return k > SA_K_MAX ? SA_K_MAX : k;
 }
 /*---------------------------------------------------------------------------*/
+static uint8_t
+rx_class_mask(void)
+{
+  uint8_t i, mask = 0;
+
+  for(i = 0; i < SA_MAX_RX_PEERS; i++) {
+    if(rx_tab[i].used) {
+      mask |= (uint8_t)(1 << rx_tab[i].cls);
+    }
+  }
+  return mask;
+}
+/*---------------------------------------------------------------------------*/
+/* Class signalled to the next hop with every frame of a burst. */
+static uint8_t
+tx_class(const linkaddr_t *peer)
+{
+  const struct sa_entry *e = find(tx_tab, SA_MAX_TX_PEERS, peer, 0);
+  return e != NULL ? e->cls : SCHC_SLOT_CLASS_NONE;
+}
+/*---------------------------------------------------------------------------*/
 static void
 on_hop_tx(const struct schc_tsch_meta *m)
 {
   struct sa_entry *e = find(tx_tab, SA_MAX_TX_PEERS, &m->peer_addr, 0);
-  uint8_t k;
+  uint8_t k, cls;
 
   /* Excluded from MSF's NumCellsUsed: bursts are served by ephemeral cells. */
   msf_exclude_tx(&m->peer_addr, 1);
 
   if(e == NULL) {
     k = plan_cells(m);
-    if(k == 0 || ensure_sf() == NULL ||
+    cls = sa_cells_tx_class(schc_net_depth(), rx_class_mask());
+    if(k == 0 || cls == SA_CLASS_NONE || ensure_sf() == NULL ||
        (e = find(tx_tab, SA_MAX_TX_PEERS, &m->peer_addr, 1)) == NULL) {
       return;
     }
     e->role = ROLE_TX;
+    e->cls = cls;
     e->k = k;
     place(e);
     e->ack_base = acked(&m->peer_addr);
     e->t_alloc = clock_time();
-    LOG_INFO("SA ALLOC role=tx peer=%u frames=%u cells=0/%u base=%u ch=%u\n",
-             ID(&m->peer_addr), (unsigned)(m->num_frags - m->frag_index), k, e->base, e->ch);
+    LOG_INFO("SA ALLOC role=tx peer=%u frames=%u cells=0/%u base=%u ch=%u class=%u\n",
+             ID(&m->peer_addr), (unsigned)(m->num_frags - m->frag_index), k, e->base, e->ch,
+             e->cls);
   } else if(m->frag_index == 0) {
     e->last_enqueued = 0;          /* a new burst extends the allocation */
     e->t_alloc = clock_time();
@@ -303,22 +356,30 @@ static void
 on_hop_rx(const struct schc_tsch_meta *m)
 {
   struct sa_entry *e = find(rx_tab, SA_MAX_RX_PEERS, &m->peer_addr, 0);
-  uint8_t k;
+  uint8_t i, k;
 
   if(e == NULL) {
     k = plan_cells(m);
-    if(m->is_last_frag || k == 0 || ensure_sf() == NULL ||
+    for(i = 0; i < SA_MAX_TX_PEERS; i++) {
+      if(tx_tab[i].used && tx_tab[i].cls == m->slot_class) {
+        /* Stale depth on one side: refuse; the sender detects the deaf cells. */
+        LOG_INFO("SA REFUSE peer=%u class=%u\n", ID(&m->peer_addr), m->slot_class);
+        return;
+      }
+    }
+    if(m->is_last_frag || k == 0 || m->slot_class > 1 || ensure_sf() == NULL ||
        (e = find(rx_tab, SA_MAX_RX_PEERS, &m->peer_addr, 1)) == NULL) {
       return;
     }
     e->role = ROLE_RX;
+    e->cls = m->slot_class;
     e->k = k;
     place(e);
     e->t_alloc = clock_time();
     install(e);
-    LOG_INFO("SA ALLOC role=rx peer=%u frames=%u cells=%u/%u base=%u ch=%u\n",
+    LOG_INFO("SA ALLOC role=rx peer=%u frames=%u cells=%u/%u base=%u ch=%u class=%u\n",
              ID(&m->peer_addr), (unsigned)(m->num_frags - m->frag_index), e->n_ts, k,
-             e->base, e->ch);
+             e->base, e->ch, e->cls);
   } else if(m->frag_index == 0) {
     e->t_alloc = clock_time();     /* back-to-back burst */
   }
@@ -362,6 +423,7 @@ schc_aware_start(void)
   memset(tx_tab, 0, sizeof(tx_tab));
   memset(rx_tab, 0, sizeof(rx_tab));
   schc_tsch_register(handler);
+  schc_tsch_register_class(tx_class);
   msf_set_packet_ready_hook(on_packet_ready);
   LOG_INFO("SA started len=%u kmax=%u\n", SA_SLOTFRAME_LENGTH, SA_K_MAX);
 }

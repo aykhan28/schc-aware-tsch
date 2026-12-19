@@ -77,12 +77,33 @@ simulations/baseline_smoke/run_smoke.sh
 make -C tests/unit
 simulations/phase2_smoke/run_phase2.sh
 .venv/bin/python analysis/parse_sim_log.py logs/phase2_*.log --table
+
+# Phase 3: lossy smoke test, full matrix (resumable, about 65 min on 8 cores), analysis
+# (needs a JDK 25 in third_party/jdk-25, the version used to build Cooja)
+simulations/phase3_matrix/run_matrix.py --smoke
+simulations/phase3_matrix/run_matrix.py --jobs 7
+.venv/bin/python analysis/extract_matrix.py
+.venv/bin/python analysis/stats_matrix.py
+.venv/bin/python analysis/plot_matrix.py
 ```
 
 Contiki-NG does not ship RFC 9033 MSF or SCHC. Section 1 of
 [`docs/architecture.md`](docs/architecture.md) maps the in-tree TSCH, 6top, Orchestra,
 6LoWPAN and ENERGEST hooks used by this project. Section 6 describes the implementation
 of the SCHC layer, MSF and the SCHC-aware scheduler.
+
+## Key Findings (Phase 3)
+
+200 Cooja runs (10-30 nodes, lossy channel, 10 seeds, 95 % CI):
+
+- Compared with RFC 9033 MSF, SCHC-aware allocation cuts mean bulk latency by 46-79 % for 2-16 %
+  more radio time. Delivery is not significantly different.
+- Compared with Orchestra tuned for delivery (7-slot period), it uses 69-77 % less radio time, but its
+  latency is several times higher. Orchestra is the better choice if energy does not matter and
+  the network is small.
+- With telemetry only, it behaves exactly like MSF: no fragments, no extra cells.
+
+![Latency](analysis/figures/fig2_latency.png)
 
 ## 6. Repository Layout
 
@@ -92,6 +113,7 @@ schc-aware-tsch/
 │   ├── schc/       # RFC 8724 SCHC: C/D, No-ACK / ACK-on-Error F/R, SCHC-TSCH interface
 │   └── sched/
 │       ├── msf/        # RFC 9033 MSF (6P scheduling function)
+│       ├── orchestra/  # Orchestra unicast rule with corrected link removal
 │       └── schc-aware/ # Proposed SCHC-aware ephemeral burst-cell scheduler
 ├── tests/unit/     # Host unit tests of the SCHC layer
 ├── simulations/    # Cooja .csc scenarios and automation scripts
@@ -107,9 +129,11 @@ schc-aware-tsch/
 - [x] Phase 0: Isolated project skeleton, tooling and documentation.
 - [x] Phase 1: Pinned Contiki-NG/Cooja toolchain, source mapping, baseline smoke
   simulations (Orchestra, 6P/sf-simple) and architecture design.
-- [x] Phase 2: SCHC layer, RFC 9033 MSF, SCHC-aware scheduler, unit tests (34/34) and
+- [x] Phase 2: SCHC layer, RFC 9033 MSF, SCHC-aware scheduler, unit tests and
   3-scheduler Cooja smoke validation. Results are in `docs/architecture.md`, Section 6.3.
-- [ ] Phase 3: Multi-seed experiment matrix and statistical analysis.
+- [x] Phase 3: Relay slot collision fix, 200-run multi-seed evaluation and statistical analysis.
+  Results are in [`docs/results_phase3.md`](docs/results_phase3.md).
+- [ ] Phase 4: Paper / final report.
 
 ## 8. References
 

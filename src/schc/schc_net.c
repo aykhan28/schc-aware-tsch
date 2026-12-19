@@ -13,6 +13,7 @@ static struct simple_udp_connection carrier;
 static struct schc_endpoint ep;
 static struct ctimer aoe_timer;
 static schc_net_rx_cb_t app_cb;
+static uint8_t depth = SCHC_NET_DEPTH_NONE;
 static const uip_ipaddr_t *cur_sender;   /* sender of the frame being processed */
 
 /*---------------------------------------------------------------------------*/
@@ -151,6 +152,10 @@ hop_notify(uint8_t event, const linkaddr_t *peer, const uint8_t *data, uint16_t 
   memset(&m, 0, sizeof(m));
   m.event = event;
   linkaddr_copy(&m.peer_addr, peer);
+  m.slot_class = event == SCHC_TSCH_EV_HOP_RX ?
+                 schc_tsch_tc_to_class((uint8_t)((UIP_IP_BUF->vtc << 4) |
+                                                 (UIP_IP_BUF->tcflow >> 4))) :
+                 SCHC_SLOT_CLASS_NONE;
   m.num_frags = data[0];
   m.frag_index = data[1];
   m.is_last_frag = (uint8_t)(data[1] + 1 >= data[0]);
@@ -168,6 +173,36 @@ hop_notify(uint8_t event, const linkaddr_t *peer, const uint8_t *data, uint16_t 
   schc_tsch_notify(&m);
 }
 /*---------------------------------------------------------------------------*/
+/* Any unicast packet from the root (DAO-ACK, SCHC ACK), terminating here or
+ * being forwarded, reveals this node's hop depth through its hop limit. */
+static void
+learn_depth(void)
+{
+  uip_ipaddr_t root;
+  uint8_t d;
+
+  if(!NETSTACK_ROUTING.get_root_ipaddr(&root) || NETSTACK_ROUTING.node_is_root() ||
+     !uip_ipaddr_cmp(&UIP_IP_BUF->srcipaddr, &root) ||
+     uip_is_addr_mcast(&UIP_IP_BUF->destipaddr) || UIP_IP_BUF->ttl > UIP_TTL) {
+    return;
+  }
+  d = (uint8_t)(UIP_TTL - UIP_IP_BUF->ttl + 1);
+  if(d != depth) {
+    SCHC_LOG("SCHC DEPTH %u -> %u\n", depth == SCHC_NET_DEPTH_NONE ? 0 : depth, d);
+    depth = d;
+  }
+}
+/*---------------------------------------------------------------------------*/
+/* Write the hop-by-hop slot class; no transport checksum covers this field. */
+static void
+signal_class(uint8_t slot_class)
+{
+  uint8_t tc = schc_tsch_class_to_tc(slot_class);
+
+  UIP_IP_BUF->vtc = (uint8_t)((UIP_IP_BUF->vtc & 0xF0) | (tc >> 4));
+  UIP_IP_BUF->tcflow = (uint8_t)((UIP_IP_BUF->tcflow & 0x0F) | (tc << 4));
+}
+/*---------------------------------------------------------------------------*/
 static enum netstack_ip_action
 hook_input(void)
 {
@@ -175,6 +210,7 @@ hook_input(void)
   const uint8_t *d = carrier_payload(&len);
   const linkaddr_t *sender = packetbuf_addr(PACKETBUF_ADDR_SENDER);
 
+  learn_depth();
   if(d != NULL && sender != NULL && !linkaddr_cmp(sender, &linkaddr_null)) {
     hop_notify(SCHC_TSCH_EV_HOP_RX, sender, d, len);
   }
@@ -193,6 +229,7 @@ hook_output(const linkaddr_t *localdest)
   d = carrier_payload(&len);
   if(d != NULL) {
     hop_notify(SCHC_TSCH_EV_HOP_TX, localdest, d, len);
+    signal_class(d[0] > 1 ? schc_tsch_tx_class(localdest) : SCHC_SLOT_CLASS_NONE);
   }
   return NETSTACK_IP_PROCESS;
 }
@@ -246,6 +283,12 @@ schc_net_send(uint16_t src_port, uint16_t dst_port, const uint8_t *payload,
     ctimer_restart(&aoe_timer);
   }
   return n;
+}
+/*---------------------------------------------------------------------------*/
+uint8_t
+schc_net_depth(void)
+{
+  return depth;
 }
 /*---------------------------------------------------------------------------*/
 uint8_t

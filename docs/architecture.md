@@ -322,80 +322,105 @@ link-stats ETX. The cell count per hop is bounded by this value, by `remaining -
 
 A dedicated **burst slotframe** (handle 2, length `L_B = 23`) carries the ephemeral cells.
 They are computed autonomously on both sides, with no 6P round trip on the critical path
-(observation 1 in Section 1.9):
+(observation 1 in Section 1.9). Placement is a pure function in `sa_cells.c`:
 
-- **Placement:** `k = min(remaining - 1, expected_burst_slots - 1, K_MAX = 4)` contiguous
-  timeslots starting at `base = mix(SAX(tx EUI-64 || rx EUI-64)) mod L_B`, with channel offset
-  `1 + h mod 3` (0 is left to the minimal cell). The first frame of a burst travels on the base
-  schedule.
+```
+slot(j) = 2 * ((H(tx, rx) + j) mod floor(L_B / 2)) + class      j = 0 .. k-1
+channel = 1 + H(rx) mod 3                                       (0 = minimal cell)
+k       = min(remaining - 1, expected_burst_slots - 1, K_MAX = 4)
+```
+
+- **Relay rule (slot classes).** Even and odd timeslots form two classes. A directed link uses
+  one class only, and classes alternate from hop to hop. A relay therefore never holds RX and TX
+  burst cells in the same timeslot. The sender takes its class from its hop depth (parity). If its
+  own RX burst cells already use that class (stale depth after a topology change), it takes the
+  other one. If both are taken, the burst stays on the base schedule.
+- **Hop depth.** RPL rank is not a hop count under MRHOF. A node learns its depth from the hop
+  limit of packets sent by the root (DAO-ACK, SCHC ACK), whether it receives or forwards them.
+- **Class signalling.** The sender writes its class into the IPv6 Traffic Class of every burst
+  frame, at every hop (DSCP `000011` or `000111`, local-use pool). No transport checksum covers
+  this field. IPHC carries it in one byte. Both ends of a link thus agree even if a depth is
+  stale. A receiver whose own TX cells use the signalled class refuses (`SA REFUSE`).
+- **Shared receivers.** The channel offset depends on the receiver only. If cells of two children
+  coincide, one RX cell serves both, and the TX cells are SHARED so that backoff resolves
+  collisions.
 - **Burst announcement:** the burst header `[burst_len][burst_idx]` in every carrier frame.
-  The receiver installs its RX cells when it receives the first fragment (`HOP_RX`).
-- **Sender activation:** the sender plans its TX cells at `HOP_TX`. It installs them only once
-  the link-layer ACK counter towards the peer increases (link-stats, polled every 20 ms), that is,
-  once the receiver is known to listen. Measured wait in the Phase 2 smoke run: mean 445 ms,
-  max 960 ms.
-- Only one link per timeslot is possible. An occupied slot (for example a relay's own RX cells
-  from a child) is skipped on that side only.
+  The receiver installs its RX cells when it receives the first fragment (`HOP_RX`). The first
+  frame of a burst travels on the base schedule.
+- **Sender activation:** the sender installs its TX cells only once the link-layer ACK counter
+  towards the peer increases (link-stats, polled every 20 ms), that is, once the receiver is known
+  to listen.
 - The CRITICAL-urgency fallback to 6P ADD is not implemented (Section 8).
 
 ### 4.4 Deallocation and Anti-Inflation
 
-- **RX release:** on the last fragment (`is_last_frag`), after `SA_RX_IDLE = 1 s` without
-  traffic, or after a lifetime of 8 s.
+- **RX release:** on the last fragment (`is_last_frag`), after `SA_RX_IDLE = 2.5 s` without
+  traffic, or after a lifetime of 8 s. The idle bound covers two base slotframes: if the L2 ACK
+  of the first fragment is lost, the sender retries only on its next base cell, 1.01 s later.
 - **TX release:** as soon as the last fragment has left the FIFO neighbor queue. Packets
   queued behind it are counted through MSF's `PACKET_READY` hook. This rule is needed because
   the receiver frees its RX cells on the last fragment. In the first Phase 2 run, a telemetry
   frame queued behind a burst was sent on a TX cell the receiver had already freed, and was
   dropped after 8 attempts.
+- **Deaf receiver:** if one frame needs 4 attempts on burst cells, the sender releases them and
+  falls back to base cells, before the MAC drops the frame after 8 attempts.
 - **Single-frame compressed packets** (`num_frags == 1`) never cause burst cells. Every burst
   frame is subtracted from MSF's `NumCellsUsed` (`msf_exclude_tx()`), so only single-frame
   traffic drives the negotiated base allocation.
 
 ---
 
-## 5. Experimental Evaluation Plan
+## 5. Experimental Evaluation
+
+This is the Phase 3 matrix as executed. Results are in [`results_phase3.md`](results_phase3.md).
 
 ### 5.1 Schedulers Compared
 
-1. **Orchestra:** `eb_per_time_source`, `unicast_per_neighbor_rpl_ns`, `default_common`
-   (stock, pinned revision).
-2. **MSF:** project implementation of RFC 9033 (`src/sched/msf/`). `sf-simple` is reported
-   only as the Phase 1 smoke stand-in.
-3. **SCHC-aware TSCH:** proposed scheduling function (`src/sched/schc-aware/`) with the
-   SCHC layer (`src/schc/`).
+1. **Orchestra**, rules `eb_per_time_source`, receiver-based unicast for RPL non-storing mode
+   (with corrected link removal, Section 6.4) and `default_common`. Two variants: unicast period
+   17 slots (default) and 7 slots.
+2. **MSF**, project implementation of RFC 9033 with the recommended constants.
+3. **SCHC-aware**, the proposed scheduler on top of the same MSF.
 
-All three run over the same SCHC C/D + F/R layer, so that only the scheduling policy differs.
-An IPHC-only Orchestra run is kept as a stock reference.
+All variants run over the same SCHC C/D + F/R layer, so that only the scheduling policy differs.
 
 ### 5.2 Traffic Profiles
 
-| Profile | Payload | SCHC outcome | Pattern |
-|---------|---------|--------------|---------|
-| T1 Telemetry | 8-40 B UDP | Compressed, single frame | Periodic, 10-60 s |
-| T2 Bulk | 300-1200 B | 3-12 fragments (No-ACK / ACK-on-Error) | Periodic or Poisson bursts |
-| T3 Mixed | 80 % T1 + 20 % T2 | Both | Concurrent per node |
+Per node (all nodes except the root), with random phases. Odd node IDs use ACK-on-Error, even
+node IDs use No-ACK.
+
+| Profile | Telemetry (16 B, 1 frame) | Bulk (400 B, 9 fragments) |
+|---------|---------------------------|---------------------------|
+| `telemetry` | every 10 s | none |
+| `mixed` | every 20 s | every 120 s |
+| `burst` | every 60 s | every 40 s |
 
 ### 5.3 Scenarios
 
-- Topologies: 10, 20 and 30 nodes, grid and random, 2-5 hops, UDGM with
-  `success_ratio_rx` in {1.0, 0.9, 0.8}.
-- Duration: 30 min simulated time, with the first 5 min excluded as warm-up.
-- Repetitions: 10 random seeds per configuration. Results are given as mean ± 95 % CI.
+- `mixed` at 10, 20 and 30 nodes. `telemetry` and `burst` at 20 nodes.
+- Random multi-hop topologies at constant density (1300 m2 per node), 50 m range, 100 m
+  interference range. The topology depends on size and seed only, so schedulers are compared on
+  identical networks (`simulations/phase3_matrix/topology.py`).
+- UDGM with `success_ratio_rx = 0.85`. In Cooja this is the reception probability at full range;
+  at distance `d` it is `1 - (d / 50)^2 * 0.15`. ACKs are subject to the same loss.
+- 1800 s per run, the first 300 s excluded, 10 seeds: 5 scenarios x 4 variants x 10 = 200 runs.
 
 ### 5.4 Metrics
 
-| Metric | Definition | Source |
-|--------|------------|--------|
-| Energy | Radio duty cycle `(Tx + Rx ticks) / total ticks` per node, converted to charge with a CC2420-class current model | `simple-energest` |
-| PDR | Datagrams reassembled at the sink / datagrams sent (application layer, after SCHC reassembly) | `APP TX` / `APP RX` logs |
-| End-to-end latency | Sink reassembly time minus source send time, from the global Cooja clock | `APP` logs |
-| Cell utilization efficiency | Dedicated cells used for TX/RX / dedicated cells allocated, per slotframe cycle | `TSCH-LOG` per-slot + `CELLS` dumps |
-| Control overhead | 6P transactions (and failures), IE bytes for burst announcements | 6top logs |
+| Metric | Definition |
+|--------|------------|
+| Delivery | Datagrams reassembled at the sink / datagrams **generated**, including those a node could not send because it had no route or its ACK-on-Error session was busy |
+| PDR | Same numerator / datagrams handed to SCHC |
+| Latency | Sink reassembly time minus send time (global Cooja clock), delivered datagrams only |
+| Radio duty cycle | (Tx + Rx) / total time, mean over non-root nodes (`simple-energest`) |
+| Radio time per byte | Radio-on time of all non-root nodes / delivered application bytes |
+| RX cell use | Frames received / scheduled RX cell occurrences in the unicast slotframes |
 
 ### 5.5 Analysis Pipeline
 
-`simulations/*/run_*.sh` (headless Cooja) -> `logs/*.log` ->
-`analysis/parse_*.py` (JSON per run) -> aggregation and plots (`analysis/`, `.venv`).
+`run_matrix.py` (parallel, resumable) -> `logs/phase3_matrix/*.log` -> `extract_matrix.py`
+(one CSV row per run) -> `stats_matrix.py` (95 % CI, Mann-Whitney U, Welch, paired Wilcoxon,
+Holm correction) -> `plot_matrix.py` (figures).
 
 ---
 
@@ -415,6 +440,8 @@ An IPHC-only Orchestra run is kept as a stock reference.
 | `src/schc/schc_net.[ch]` | Contiki-NG binding: UDP carrier, ACK-on-Error timer, per-hop IP hook |
 | `src/sched/msf/msf.[ch]` | RFC 9033 MSF (6P SF, SFID 0) |
 | `src/sched/schc-aware/schc_aware.[ch]` | SCHC-aware ephemeral burst cells on top of MSF |
+| `src/sched/schc-aware/sa_cells.[ch]` | Cell placement and slot classes (host-testable) |
+| `src/sched/orchestra/` | Orchestra unicast rule with corrected link removal (Section 6.4) |
 | `tests/unit/` | Host unit tests (ASan/UBSan, `-Werror`) |
 | `simulations/phase2_smoke/` | 3-scheduler Cooja smoke scenario |
 | `analysis/parse_sim_log.py` | Metric extraction and comparison table |
@@ -422,7 +449,7 @@ An IPHC-only Orchestra run is kept as a stock reference.
 All modules in `src/schc/` except `schc_net.c` compile on the host. The host unit tests
 (`make -C tests/unit`) cover C/D round trips, No-ACK with and without loss, ACK-on-Error with
 lost tiles, a lost All-0 and a lost All-1 plus abort, and the metadata emission:
-**34/34 checks pass**.
+**34/34 checks pass**. Phase 3 adds relay cell separation and class signalling (53/53).
 
 ### 6.2 MSF Implementation Notes
 
@@ -434,17 +461,27 @@ lost tiles, a lost All-0 and a lost All-1 plus abort, and the metadata emission:
   MAX_NUM_CELLS`. `NumCellsUsed` counts L2 transmission attempts to the parent, capped by
   elapsed cells. Candidate list: 5 random free cells. The responder installs its RX cell only
   after the 6P response is ACKed at L2.
-- **Orphan prevention:** a 6P timeout, `RC_ERR_SEQNUM` or a schedule inconsistency triggers a
-  CLEAR at the next housekeeping period. Negotiated RX cells whose child stays silent for
-  90 periods are garbage-collected.
+- **Orphan prevention:** a timeout of an own request or `RC_ERR_SEQNUM` triggers a CLEAR at the
+  next housekeeping period. Negotiated RX cells whose child stays silent for 90 periods are
+  garbage-collected. Only the child initiates transactions (RFC 9033, Section 8).
+- **Corrections made in Phase 3.** Multi-hop lossy runs exposed errors that the Phase 2 smoke
+  run had not triggered:
+  1. CLEAR and error responses were never sent, because sixtop rejects a non-NULL body of
+     length 0. Every CLEAR ended in a timeout.
+  2. The 6P timeout was 15 s. It now follows RFC 9033, Section 9:
+     `((2^MAXBE) - 1) * MAXRETRIES * SLOTFRAME_LENGTH`, about 219 s here. With 15 s, a request
+     queued behind data timed out, and the CLEAR removed cells from a congested link.
+  3. Two queue entries per neighbor are reserved for 6P frames, so a congested node can still
+     ask for cells.
+  4. `RC_ERR_BUSY` is retried after 30-60 s (waitretry), and a request lost at L2 is retried.
 - Two Contiki-NG integration findings:
   1. `SIXTOP_MAX_TRANSACTIONS` defaults to **1** per node. A parent with several children then
      fails with `sixp_trans_alloc() ... lack of memory`. Set to 6.
   2. `link_stats.cnt_total` is refreshed only on the link-stats freshness period. Current
      counters are `cnt_total + cnt_current`. Without this fix `NumCellsUsed` stayed at 0, and
      relays overflowed their queues (15/16).
-- The smoke configuration uses `MAX_NUM_CELLS = 32` (RFC default 100) to show adaptation
-  within 300 s.
+- `MAX_NUM_CELLS` is the RFC default (100). The Phase 2 smoke run in Section 6.3 used 32 to show
+  adaptation within 300 s.
 
 ### 6.3 Phase 2 Smoke Results
 
@@ -472,6 +509,22 @@ telemetry latency, thanks to its dedicated per-neighbor unicast slotframe (lengt
 single-seed, lossless smoke run only validates the implementation. Statistical claims are
 deferred to Phase 3.
 
+### 6.4 Network Configuration for Phase 3
+
+These settings are the same for all schedulers, unless stated otherwise:
+
+- **RPL DAO timing:** retransmission timeout 20 s and 8 retries (RPL-lite defaults: 5 s, 5). With
+  the defaults a fragment burst delays the DAO-ACK long enough to trigger a local repair, which
+  detaches the whole sub-tree.
+- **Orchestra unicast rule.** The in-tree `unicast_per_neighbor_rpl_ns` rule removes the TX link
+  of the old parent on every parent switch. The old parent often stays an IPv6 neighbor, so its
+  packets are still assigned to a timeslot that has no link. They are never sent and fill the
+  shared packet buffer. `src/sched/orchestra/` contains the same rule with corrected removal.
+  `make ORCHESTRA_STOCK=1` selects the in-tree rule.
+- **Orchestra unicast period.** A sweep over {7, 11, 17, 31} slots at 30 nodes gave the best
+  delivery with 7. Phase 3 reports both 7 slots and the default 17 slots.
+- **Tables:** 32 neighbors, 40 routes, 96 links, 32 SCHC reassembly contexts.
+
 ## 7. Threats to Validity
 
 - Cooja native motes give no CPU/LPM energy breakdown, so energy is reported as radio time only.
@@ -480,8 +533,7 @@ deferred to Phase 3.
   but is disabled for timing-sensitive hardware runs.
 - The MSF baseline is a project implementation. Its behaviour (one negotiated cell after
   joining, usage-driven ADD/DELETE, CLEAR on timeout) is checked through the 6P events in the
-  Cooja logs. It has not been formally conformance-tested against RFC 9033. Phase 3 also reports
-  MSF with the RFC default `MAX_NUM_CELLS = 100`.
+  Cooja logs. It has not been formally conformance-tested against RFC 9033.
 - SCHC runs end-to-end over a UDP carrier, not as a native 802.15.4 dispatch (Section 2.1).
   The carrier overhead is the same for all schedulers, but absolute frame sizes are larger
   than with link-layer SCHC.
@@ -490,12 +542,5 @@ deferred to Phase 3.
 
 - Choice of `L_B` and `K_max`, and the burst slotframe's priority relative to the MSF
   slotframes.
-- **Relay slot contention** (found in the Phase 2 log review): on relay node 2, RX cells
-  from child 4 (ts 10-13) overlapped TX cells towards the root (ts 11-14). Only 1/4 TX cells
-  could be installed. Candidates: separate RX/TX burst slotframes, or collision-aware offsets.
-- ACK-on-Error retransmissions were not triggered on lossless UDGM. They are covered by the
-  unit tests and are to be measured with `success_ratio_rx < 1` in Phase 3.
 - CRITICAL-urgency 6P fallback and MSF RELOCATE are not implemented.
-- Join time varies between runs (Orchestra node 6 joined at 210 s). Phase 3 uses 30 min runs,
-  a warm-up exclusion and 10 seeds.
 - Interaction of temporary burst cells with RPL parent switches during a fragment train.

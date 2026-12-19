@@ -4,6 +4,7 @@
 #include "net/mac/tsch/sixtop/sixp-trans.h"
 #include "net/link-stats.h"
 #include "net/packetbuf.h"
+#include "net/queuebuf.h"
 #include "lib/random.h"
 #include "sys/log.h"
 #include <string.h>
@@ -43,7 +44,10 @@ static uint8_t num_tx;
 static struct rx_entry rx_cells[MSF_MAX_NEG_RX_CELLS];
 static struct resp_ctx resp_pool[RESP_POOL];
 static uint16_t num_elapsed, num_used, last_tx_cnt, excluded;
-static uint8_t busy;
+static uint8_t busy;                  /* own 6P request in progress ... */
+static linkaddr_t busy_peer;          /* ... with this peer ... */
+static clock_time_t busy_since;       /* ... since */
+static clock_time_t wait_start, wait_len;   /* waitretry back-off */
 static uint8_t need_clear;
 static linkaddr_t clear_peer;
 static struct msf_cell pending_del;
@@ -55,18 +59,6 @@ static msf_packet_ready_hook_t packet_ready_hook;
 
 /*---------------------------------------------------------------------------*/
 /* Helpers                                                                    */
-/*---------------------------------------------------------------------------*/
-uint16_t
-msf_sax(const uint8_t *d, uint8_t len)
-{
-  uint32_t h = 0;
-  uint8_t i;
-
-  for(i = 0; i < len; i++) {
-    h ^= (h << 5) + (h >> 2) + d[i];
-  }
-  return (uint16_t)(h ^ (h >> 16));
-}
 /*---------------------------------------------------------------------------*/
 static struct msf_cell
 auto_cell(const linkaddr_t *a)
@@ -240,6 +232,19 @@ ensure_schedule(void)
 /*---------------------------------------------------------------------------*/
 /* 6P initiator                                                               */
 /*---------------------------------------------------------------------------*/
+static void
+request_sent(void *arg, uint16_t arg_len, const linkaddr_t *dest, sixp_output_status_t status)
+{
+  (void)arg;
+  (void)arg_len;
+  if(status == SIXP_OUTPUT_STATUS_FAILURE && busy && linkaddr_cmp(dest, &busy_peer)) {
+    /* Not delivered at L2: sixtop terminates the transaction without calling
+     * the SF. Retry with a new one at a later housekeeping period. */
+    busy = 0;
+    LOG_INFO("MSF TXFAIL peer=%u\n", ID(dest));
+  }
+}
+/*---------------------------------------------------------------------------*/
 static int
 send_request(sixp_pkt_cmd_t cmd, const linkaddr_t *peer,
              const struct msf_cell *cells, uint8_t n_cells, uint8_t num_cells)
@@ -269,11 +274,17 @@ send_request(sixp_pkt_cmd_t cmd, const linkaddr_t *peer,
     }
     len = (uint16_t)(4 + n_cells * CELL_LEN);
   }
-  if(sixp_output(SIXP_PKT_TYPE_REQUEST, code, MSF_SFID, req_body, len, peer,
-                 NULL, NULL, 0) < 0) {
-    return -1;
+  if(sixp_trans_find(peer) != NULL) {
+    return -1;                     /* previous transaction still closing */
   }
   busy = 1;
+  busy_since = clock_time();
+  linkaddr_copy(&busy_peer, peer);
+  if(sixp_output(SIXP_PKT_TYPE_REQUEST, code, MSF_SFID, req_body, len, peer,
+                 request_sent, NULL, 0) < 0) {
+    busy = 0;
+    return -1;
+  }
   return 0;
 }
 /*---------------------------------------------------------------------------*/
@@ -341,6 +352,10 @@ response_input(sixp_pkt_rc_t rc, const uint8_t *body, uint16_t body_len,
     return;
   }
   if(rc != SIXP_PKT_RC_SUCCESS) {
+    /* waitretry (RFC 9033, Table 1) */
+    wait_start = clock_time();
+    wait_len = MSF_WAIT_DURATION_MIN +
+               random_rand() % (MSF_WAIT_DURATION_MAX - MSF_WAIT_DURATION_MIN);
     LOG_INFO("MSF RESP peer=%u cmd=%u rc=%u\n", ID(peer), cmd, rc);
     return;
   }
@@ -422,8 +437,9 @@ send_response(sixp_pkt_rc_t rc, const linkaddr_t *peer, const struct msf_cell *c
     put_cell(resp_body, c);
     len = CELL_LEN;
   }
+  /* sixtop rejects a non-NULL body of length 0 (CLEAR and error responses). */
   sixp_output(SIXP_PKT_TYPE_RESPONSE, (sixp_pkt_code_t)(uint8_t)rc, MSF_SFID,
-              resp_body, len, peer, cb, arg, arg != NULL ? sizeof(struct resp_ctx) : 0);
+              len > 0 ? resp_body : NULL, len, peer, cb, arg, arg != NULL ? sizeof(struct resp_ctx) : 0);
 }
 /*---------------------------------------------------------------------------*/
 static void
@@ -507,8 +523,11 @@ sf_input(sixp_pkt_type_t type, sixp_pkt_code_t code, const uint8_t *body,
 static void
 sf_timeout(sixp_pkt_cmd_t cmd, const linkaddr_t *peer)
 {
-  busy = 0;
   LOG_INFO("MSF TIMEOUT cmd=%u peer=%u\n", cmd, ID(peer));
+  if(!busy || !linkaddr_cmp(peer, &busy_peer)) {
+    return;       /* responder side: the initiator (child) resolves it */
+  }
+  busy = 0;
   if(cmd != SIXP_PKT_CMD_CLEAR) {
     /* The responder may have installed cells we never learned about:
      * CLEAR both sides at the next housekeeping period. */
@@ -521,9 +540,11 @@ static void
 sf_error(sixp_error_t err, sixp_pkt_cmd_t cmd, uint8_t seqno, const linkaddr_t *peer)
 {
   (void)seqno;
-  busy = 0;
+  if(busy && linkaddr_cmp(peer, &busy_peer)) {
+    busy = 0;
+  }
   LOG_INFO("MSF ERROR err=%u cmd=%u peer=%u\n", err, cmd, ID(peer));
-  if(err == SIXP_ERROR_SCHEDULE_INCONSISTENCY) {
+  if(err == SIXP_ERROR_SCHEDULE_INCONSISTENCY && has_parent && linkaddr_cmp(peer, &parent)) {
     need_clear = 1;
     linkaddr_copy(&clear_peer, peer);
   }
@@ -560,6 +581,10 @@ housekeeping(void *ptr)
   }
   sf = msf_sf_get();
 
+  if(busy && clock_time() - busy_since > MSF_6P_TIMEOUT + 5 * CLOCK_SECOND) {
+    busy = 0;                      /* sixtop never reported back */
+  }
+
   /* Pending CLEAR (timeout, inconsistency, parent switch). */
   if(need_clear && !busy) {
     clear_local(&clear_peer);
@@ -580,7 +605,10 @@ housekeeping(void *ptr)
     num_used += delta < num_tx ? delta : num_tx;
   }
 
-  if(has_parent && !busy && !need_clear) {
+  if(wait_len != 0 && clock_time() - wait_start >= wait_len) {
+    wait_len = 0;
+  }
+  if(has_parent && !busy && !need_clear && wait_len == 0) {
     if(num_tx == 0) {
       request_add();       /* RFC 9033: one negotiated cell after joining */
     } else if(num_elapsed >= MSF_MAX_NUM_CELLS) {
@@ -676,6 +704,15 @@ msf_callback_packet_ready(void)
 
   /* On-demand AutoTxCell towards any unicast destination. */
   if(is_unicast(dest) && ensure_schedule()) {
+    if(!packetbuf_attr(PACKETBUF_ATTR_MAC_METADATA)) {     /* not a 6P frame */
+      struct tsch_neighbor *n = tsch_queue_get_nbr(dest);
+      if((n != NULL && tsch_queue_nbr_packet_count(n) >=
+          TSCH_QUEUE_NUM_PER_NEIGHBOR - 1 - MSF_QUEUE_RESERVE) ||
+         queuebuf_numfree() <= MSF_QUEUE_RESERVE) {
+        LOG_INFO("MSF QFULL peer=%u\n", ID(dest));
+        return -1;
+      }
+    }
     install_auto_tx(dest);
   }
   if(is_unicast(dest) && packet_ready_hook != NULL) {

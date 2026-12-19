@@ -4,6 +4,8 @@
  *   2. No-ACK fragmentation/reassembly (lossless and with a lost fragment)
  *   3. ACK-on-Error with artificial fragment loss and selective retransmission
  *   4. schc_tsch_notify() metadata emission
+ *   5. Ephemeral cell placement: no RX/TX overlap at relays
+ *   6. Hop-by-hop slot class signalling
  */
 #include <stdio.h>
 #include <string.h>
@@ -12,6 +14,7 @@
 #include "schc.h"
 #include "schc_comp.h"
 #include "schc_rules.h"
+#include "sa_cells.h"
 
 static int passed, failed;
 
@@ -336,6 +339,135 @@ test_notify(void)
   schc_tsch_register(NULL);
 }
 /*---------------------------------------------------------------------------*/
+#define L_B   23
+#define K_MAX 4
+#define N_CH  3
+
+/* Cooja EUI-64 of a node: the node ID repeated in each 16-bit group. */
+static void
+eui(uint8_t a[8], uint16_t id)
+{
+  int i;
+  for(i = 0; i < 4; i++) {
+    a[2 * i] = (uint8_t)(id >> 8);
+    a[2 * i + 1] = (uint8_t)id;
+  }
+}
+
+static uint32_t
+cells_mask(uint16_t tx, uint16_t rx, uint8_t cls, uint8_t k, struct sa_placement *p)
+{
+  uint8_t a[8], b[8], n, j;
+  uint16_t ts[L_B];
+  uint32_t m = 0;
+
+  eui(a, tx);
+  eui(b, rx);
+  n = sa_cells_place(a, b, 8, cls, k, L_B, N_CH, p, ts);
+  for(j = 0; j < n; j++) {
+    m |= 1UL << ts[j];
+  }
+  return m;
+}
+
+static int
+popcount(uint32_t x)
+{
+  int n = 0;
+  for(; x != 0; x &= x - 1) n++;
+  return n;
+}
+
+static void
+test_relay_cells(void)
+{
+  struct sa_placement p, q;
+  uint32_t rx, tx;
+  int child, relay, parent, depth, overlap = 0, same_cls_overlap = 0, short_alloc = 0;
+  int bad_range = 0, ch_mismatch = 0, asymmetric = 0;
+  uint8_t cr, ct;
+
+  printf("[5] relay RX/TX ephemeral cell separation\n");
+
+  /* Phase 2 regression: child 4 -> relay 2 -> root 1. */
+  rx = cells_mask(4, 2, sa_cells_tx_class(2, 0), K_MAX, &p);
+  tx = cells_mask(2, 1, sa_cells_tx_class(1, 0), K_MAX, &q);
+  CHECK((rx & tx) == 0, "4 -> 2 -> 1: RX and TX cells are disjoint at relay 2");
+  CHECK(popcount(rx) == K_MAX && popcount(tx) == K_MAX, "4 -> 2 -> 1: all 4/4 cells usable");
+
+  /* Exhaustive: every child/relay/parent triple of 30 nodes, depths 2..6. */
+  for(child = 1; child <= 30; child++) {
+    for(relay = 1; relay <= 30; relay++) {
+      for(parent = 1; parent <= 30; parent++) {
+        if(child == relay || relay == parent || child == parent) {
+          continue;
+        }
+        for(depth = 2; depth <= 6; depth++) {
+          cr = sa_cells_tx_class((uint8_t)depth, 0);
+          ct = sa_cells_tx_class((uint8_t)(depth - 1), (uint8_t)(1 << cr));
+          rx = cells_mask((uint16_t)child, (uint16_t)relay, cr, K_MAX, &p);
+          tx = cells_mask((uint16_t)relay, (uint16_t)parent, ct, K_MAX, &q);
+          overlap += (rx & tx) != 0;
+          short_alloc += popcount(rx) != K_MAX || popcount(tx) != K_MAX;
+          bad_range += (rx | tx) >> L_B != 0 || p.ch < 1 || p.ch > N_CH;
+        }
+        /* Same class on both hops (no parity rule) does collide. */
+        same_cls_overlap += (cells_mask((uint16_t)child, (uint16_t)relay, 0, K_MAX, &p) &
+                             cells_mask((uint16_t)relay, (uint16_t)parent, 0, K_MAX, &q)) != 0;
+        /* Children of one receiver share its channel offset. */
+        cells_mask((uint16_t)child, (uint16_t)relay, 0, K_MAX, &p);
+        cells_mask((uint16_t)parent, (uint16_t)relay, 0, K_MAX, &q);
+        ch_mismatch += p.ch != q.ch;
+      }
+      if(child != relay) {
+        asymmetric += cells_mask((uint16_t)child, (uint16_t)relay, 0, K_MAX, &p) !=
+                      cells_mask((uint16_t)relay, (uint16_t)child, 0, K_MAX, &q);
+      }
+    }
+  }
+  CHECK(overlap == 0, "no RX/TX overlap for any relay triple and depth");
+  CHECK(short_alloc == 0, "every link always gets its k distinct cells");
+  CHECK(bad_range == 0, "timeslots and channel offsets in range");
+  CHECK(same_cls_overlap > 0, "the test detects overlaps when the class rule is absent");
+  CHECK(ch_mismatch == 0, "channel offset depends on the receiver only");
+  CHECK(asymmetric > 0, "placement is direction-aware (src, dst)");
+
+  /* Stale depth: secondary class, or no burst cells at all. */
+  CHECK(sa_cells_tx_class(3, 0) == 1 && sa_cells_tx_class(2, 0) == 0, "class = depth parity");
+  CHECK(sa_cells_tx_class(1, 1 << 1) == 0, "preferred class busy with RX -> other class");
+  CHECK(sa_cells_tx_class(1, 3) == SA_CLASS_NONE, "both classes busy with RX -> no burst cells");
+  CHECK(sa_cells_tx_class(SA_DEPTH_NONE, 0) == SA_CLASS_NONE, "unknown depth -> no burst cells");
+  CHECK(cells_mask(4, 2, SA_CLASS_NONE, K_MAX, &p) == 0, "invalid class places no cell");
+  CHECK(popcount(cells_mask(4, 2, 0, 200, &p)) == L_B / 2, "k is clipped to the class size");
+}
+/*---------------------------------------------------------------------------*/
+static uint8_t
+fixed_class(const linkaddr_t *peer)
+{
+  return peer->u8[7] & 1;
+}
+
+static void
+test_class_signalling(void)
+{
+  linkaddr_t peer;
+
+  printf("[6] hop-by-hop slot class signalling\n");
+  CHECK(schc_tsch_class_to_tc(0) == 0x0C && schc_tsch_class_to_tc(1) == 0x1C,
+        "classes use local-use DSCPs 000011 / 000111, ECN = 0");
+  CHECK(schc_tsch_tc_to_class(schc_tsch_class_to_tc(0)) == 0 &&
+        schc_tsch_tc_to_class(schc_tsch_class_to_tc(1)) == 1, "codec round trip");
+  CHECK(schc_tsch_tc_to_class(schc_tsch_class_to_tc(SCHC_SLOT_CLASS_NONE)) ==
+        SCHC_SLOT_CLASS_NONE && schc_tsch_tc_to_class(0xB8) == SCHC_SLOT_CLASS_NONE,
+        "default and foreign traffic classes decode to 'not signalled'");
+  memset(&peer, 0, sizeof(peer));
+  peer.u8[7] = 3;
+  CHECK(schc_tsch_tx_class(&peer) == SCHC_SLOT_CLASS_NONE, "no scheduler -> not signalled");
+  schc_tsch_register_class(fixed_class);
+  CHECK(schc_tsch_tx_class(&peer) == 1, "registered scheduler provides the class");
+  schc_tsch_register_class(NULL);
+}
+/*---------------------------------------------------------------------------*/
 int
 main(void)
 {
@@ -343,6 +475,8 @@ main(void)
   test_noack();
   test_aoe();
   test_notify();
+  test_relay_cells();
+  test_class_signalling();
   printf("\nSCHC unit tests: %d passed, %d failed\n", passed, failed);
   return failed == 0 ? 0 : 1;
 }

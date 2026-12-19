@@ -10,8 +10,11 @@
  *                 parent), added/deleted through 6P according to
  *                 NumCellsUsed / NumCellsElapsed over MAX_NUM_CELLS.
  *
- * Robustness additions (Phase 1 sf-simple observations):
- *  - a 6P timeout or schedule inconsistency triggers a CLEAR with the peer,
+ * 6P transactions are only initiated towards the parent (Section 8).
+ *
+ * Robustness additions:
+ *  - a timeout of an own request or RC_ERR_SEQNUM triggers a CLEAR,
+ *  - MSF_QUEUE_RESERVE queue entries are kept free for 6P frames,
  *  - negotiated RX cells whose child stays silent for MSF_RX_IDLE_TICKS
  *    housekeeping periods are garbage-collected (orphan cells).
  *
@@ -21,6 +24,7 @@
 #define MSF_H_
 
 #include "contiki.h"
+#include "msf_hash.h"
 #include "net/linkaddr.h"
 #include "net/mac/tsch/tsch.h"
 #include "net/mac/tsch/sixtop/sixtop.h"
@@ -71,11 +75,22 @@
 #define MSF_MAX_NEG_RX_CELLS     MSF_CONF_MAX_NEG_RX_CELLS
 #endif
 #define MSF_CELL_LIST_SIZE       5
+/* RFC 9033, Section 9: ((2^MAXBE) - 1) * MAXRETRIES * SLOTFRAME_LENGTH
+ * (10 ms slots). A shorter value expires while the request still waits behind
+ * data in a congested queue; the resulting CLEAR then removes capacity. */
 #ifndef MSF_CONF_6P_TIMEOUT
-#define MSF_6P_TIMEOUT           (15 * CLOCK_SECOND)
+#define MSF_6P_TIMEOUT           ((clock_time_t)((1UL << TSCH_MAC_MAX_BE) - 1) * \
+                                  TSCH_MAC_MAX_FRAME_RETRIES * \
+                                  MSF_SLOTFRAME_LENGTH * CLOCK_SECOND / 100)
 #else
 #define MSF_6P_TIMEOUT           MSF_CONF_6P_TIMEOUT
 #endif
+/* RFC 9033, Table 2: wait before retrying after RC_ERR_BUSY / RC_ERR_LOCKED. */
+#define MSF_WAIT_DURATION_MIN    (30 * CLOCK_SECOND)
+#define MSF_WAIT_DURATION_MAX    (60 * CLOCK_SECOND)
+/* Queue entries data frames may not use, so that 6P requests can still be
+ * enqueued (and capacity added) while a neighbor queue is congested. */
+#define MSF_QUEUE_RESERVE        2
 #ifndef MSF_CONF_RX_IDLE_TICKS
 #define MSF_RX_IDLE_TICKS        90     /* housekeeping periods (~1 slotframe) */
 #else
@@ -104,8 +119,5 @@ void msf_set_packet_ready_hook(msf_packet_ready_hook_t hook);
 
 /* Number of negotiated TX cells to the preferred parent. */
 uint8_t msf_num_negotiated_tx(void);
-
-/* Autonomous-cell hash (SAX) of a link-layer address. */
-uint16_t msf_sax(const uint8_t *data, uint8_t len);
 
 #endif /* MSF_H_ */

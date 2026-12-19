@@ -53,9 +53,14 @@ struct schc_tsch_meta {
   uint8_t    expected_burst_slots; /* TX cells needed incl. ETX margin        */
   uint8_t    urgency;            /* schc_urgency_t                            */
   uint8_t    success;            /* BURST_END only: 1 = delivered             */
+  uint8_t    slot_class;         /* HOP_RX: class signalled by the previous hop */
   uint16_t   deadline_slots;     /* relative deadline in timeslots (0 = none) */
   uint64_t   asn_created;        /* ASN at creation (0 on host builds)        */
 };
+
+/* Hop-by-hop slot class, carried in the IPv6 Traffic Class of burst frames
+ * (DSCP from the local-use pool, so the UDP payload is never modified). */
+#define SCHC_SLOT_CLASS_NONE  0xFF
 
 typedef void (*schc_tsch_handler_t)(const struct schc_tsch_meta *meta);
 
@@ -64,6 +69,16 @@ void schc_tsch_register(schc_tsch_handler_t handler);
 
 /* Deliver a metadata record to the registered consumer, if any. */
 void schc_tsch_notify(const struct schc_tsch_meta *meta);
+
+/* Slot class the scheduler wants signalled to peer with the current burst
+ * frame. Queried right after the HOP_TX notification. */
+typedef uint8_t (*schc_tsch_class_fn_t)(const linkaddr_t *peer);
+void schc_tsch_register_class(schc_tsch_class_fn_t fn);
+uint8_t schc_tsch_tx_class(const linkaddr_t *peer);
+
+/* Traffic Class codec: 0 = not signalled. */
+uint8_t schc_tsch_class_to_tc(uint8_t slot_class);
+uint8_t schc_tsch_tc_to_class(uint8_t tc);
 
 /* Number of records delivered since boot (diagnostics / unit tests). */
 uint32_t schc_tsch_notify_count(void);

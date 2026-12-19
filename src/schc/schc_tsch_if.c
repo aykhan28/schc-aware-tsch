@@ -6,6 +6,7 @@
 #endif
 
 static schc_tsch_handler_t handler;
+static schc_tsch_class_fn_t class_fn;
 static uint32_t notify_count;
 
 /*---------------------------------------------------------------------------*/
@@ -31,6 +32,33 @@ schc_tsch_notify(const struct schc_tsch_meta *meta)
   }
 #endif
   handler(&m);
+}
+/*---------------------------------------------------------------------------*/
+void
+schc_tsch_register_class(schc_tsch_class_fn_t fn)
+{
+  class_fn = fn;
+}
+/*---------------------------------------------------------------------------*/
+uint8_t
+schc_tsch_tx_class(const linkaddr_t *peer)
+{
+  return class_fn != NULL ? class_fn(peer) : SCHC_SLOT_CLASS_NONE;
+}
+/*---------------------------------------------------------------------------*/
+/* DSCP xxxx11 (experimental / local use, RFC 2474): 000011 and 000111. */
+uint8_t
+schc_tsch_class_to_tc(uint8_t slot_class)
+{
+  return slot_class > 1 ? 0 : (uint8_t)((0x03 | (slot_class << 2)) << 2);
+}
+/*---------------------------------------------------------------------------*/
+uint8_t
+schc_tsch_tc_to_class(uint8_t tc)
+{
+  uint8_t dscp = tc >> 2;
+
+  return dscp == 0x03 ? 0 : dscp == 0x07 ? 1 : SCHC_SLOT_CLASS_NONE;
 }
 /*---------------------------------------------------------------------------*/
 uint32_t

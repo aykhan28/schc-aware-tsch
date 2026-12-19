@@ -23,6 +23,11 @@
 #define SCHC_NET_AOE_TIMEOUT SCHC_NET_CONF_AOE_TIMEOUT
 #endif
 
+/* Hop depth of this node (1 = child of the root), learned from the hop limit
+ * of packets sent by the root. */
+#define SCHC_NET_DEPTH_NONE 0xFF
+uint8_t schc_net_depth(void);
+
 /* Application callback at the sink: decompressed UDP payload of a datagram. */
 typedef void (*schc_net_rx_cb_t)(const uip_ipaddr_t *src, uint16_t src_port,
                                  uint16_t dst_port, uint8_t rule_id,

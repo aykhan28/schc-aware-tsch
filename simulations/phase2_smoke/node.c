@@ -40,9 +40,18 @@
 #define LOG_LEVEL LOG_LEVEL_INFO
 
 #define ROOT_ID           1
-#define TELEM_INTERVAL    (10 * CLOCK_SECOND)
-#define BULK_INTERVAL     (60 * CLOCK_SECOND)
-#define BULK_FIRST        (45 * CLOCK_SECOND)
+/* Traffic profile; BULK_S = 0 disables bulk traffic. */
+#ifndef TELEM_S
+#define TELEM_S           10
+#endif
+#ifndef BULK_S
+#define BULK_S            60
+#endif
+#ifndef BULK_FIRST_S
+#define BULK_FIRST_S      (45 + node_id * 7)
+#endif
+#define TELEM_INTERVAL    (TELEM_S * CLOCK_SECOND)
+#define BULK_INTERVAL     ((clock_time_t)BULK_S * CLOCK_SECOND)
 #define CELLS_INTERVAL    (30 * CLOCK_SECOND)
 #define TELEM_LEN         16
 #define BULK_LEN          400
@@ -153,7 +162,9 @@ PROCESS_THREAD(node_process, ev, data)
   schc_net_init(is_root ? sink_rx : NULL);
 
   etimer_set(&telem_timer, TELEM_INTERVAL + (random_rand() % TELEM_INTERVAL));
-  etimer_set(&bulk_timer, BULK_FIRST + (clock_time_t)node_id * 7 * CLOCK_SECOND);
+#if BULK_S > 0
+  etimer_set(&bulk_timer, (clock_time_t)(BULK_FIRST_S) * CLOCK_SECOND);
+#endif
   etimer_set(&cells_timer, CELLS_INTERVAL);
 
   while(1) {
@@ -173,12 +184,12 @@ PROCESS_THREAD(node_process, ev, data)
         n = send_app(TYPE_TELEM, ++telem_seq, TELEM_LEN, SCHC_FRAG_NO_ACK);
         LOG_INFO("APP TX type=tel seq=%" PRIu32 " len=%u frames=%d\n", telem_seq, TELEM_LEN, n);
       } else {
-        LOG_INFO("APP NOTJOINED\n");
+        LOG_INFO("APP NOTJOINED type=tel\n");
       }
     }
 
-    if(etimer_expired(&bulk_timer)) {
-      etimer_reset(&bulk_timer);
+    if(BULK_S > 0 && ev == PROCESS_EVENT_TIMER && data == &bulk_timer) {
+      etimer_set(&bulk_timer, BULK_INTERVAL);
       if(NETSTACK_ROUTING.node_is_reachable()) {
         if(schc_net_busy()) {
           LOG_INFO("APP BUSY type=bulk seq=%" PRIu32 "\n", bulk_seq + 1);
@@ -188,7 +199,7 @@ PROCESS_THREAD(node_process, ev, data)
                    BULK_LEN, n, bulk_mode == SCHC_FRAG_ACK_ON_ERROR ? "aoe" : "noack");
         }
       } else {
-        LOG_INFO("APP NOTJOINED\n");
+        LOG_INFO("APP NOTJOINED type=bulk\n");
       }
     }
   }
