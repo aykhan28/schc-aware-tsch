@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Paper figures for the Phase 3 matrix (PNG and PDF in analysis/figures/).
 
-Points and bars are means over seeds, error bars are 95 % confidence intervals
+Points and bars are means over the independent seeds (3-20, see
+stats_matrix.py), error bars are 95 % confidence intervals
 (analysis/results/summary.csv). Each scheduler keeps its color and marker in
 every figure.
 """
@@ -11,6 +12,8 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import pandas as pd
+
+from stats_matrix import SEED_SETS
 
 RES, FIG = Path("analysis/results"), Path("analysis/figures")
 INK, INK2, GRID = "#191919", "#666666", "#e6e6e6"
@@ -120,7 +123,7 @@ def main():
 
     # 4. Cell use and life cycle of ephemeral cells
     runs = pd.read_csv(RES / "runs.csv")
-    sa = runs[runs.scheduler == "schc_aware"]
+    sa = runs[(runs.scheduler == "schc_aware") & runs.seed.isin(SEED_SETS["independent"])]
     fig, ax = plt.subplots(1, 2, figsize=(8.6, 3.1), gridspec_kw={"width_ratios": [1.25, 1]})
     bars(ax[0], d, [(n, "mixed", f"{n} nodes") for n in SIZES], "rx_cell_use", 100, "{:.0f}")
     ax[0].set_title("Use of scheduled unicast RX cells (mixed)")

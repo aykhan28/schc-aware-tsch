@@ -403,7 +403,9 @@ node IDs use No-ACK.
   identical networks (`simulations/phase3_matrix/topology.py`).
 - UDGM with `success_ratio_rx = 0.85`. In Cooja this is the reception probability at full range;
   at distance `d` it is `1 - (d / 50)^2 * 0.15`. ACKs are subject to the same loss.
-- 1800 s per run, the first 300 s excluded, 10 seeds: 5 scenarios x 4 variants x 10 = 200 runs.
+- 1800 s per run, the first 300 s excluded. Seeds 1-10 cover all 5 scenarios x 4 variants (200 runs).
+  Seeds 11-20 extend `mixed` at 20 and 30 nodes and `burst` at 20 nodes (120 runs), with frozen code.
+- Primary results use seeds 3-20. Seeds 1-2 shared topologies with the tuning runs.
 
 ### 5.4 Metrics
 
@@ -420,7 +422,7 @@ node IDs use No-ACK.
 
 `run_matrix.py` (parallel, resumable) -> `logs/phase3_matrix/*.log` -> `extract_matrix.py`
 (one CSV row per run) -> `stats_matrix.py` (95 % CI, Mann-Whitney U, Welch, paired Wilcoxon,
-Holm correction) -> `plot_matrix.py` (figures).
+Holm and Benjamini-Hochberg correction) -> `plot_matrix.py` (figures).
 
 ---
 

@@ -78,7 +78,7 @@ make -C tests/unit
 simulations/phase2_smoke/run_phase2.sh
 .venv/bin/python analysis/parse_sim_log.py logs/phase2_*.log --table
 
-# Phase 3: lossy smoke test, full matrix (resumable, about 65 min on 8 cores), analysis
+# Phase 3: lossy smoke test, full matrix (resumable, about 2 h on 8 cores), analysis
 # (needs a JDK 25 in third_party/jdk-25, the version used to build Cooja)
 simulations/phase3_matrix/run_matrix.py --smoke
 simulations/phase3_matrix/run_matrix.py --jobs 7
@@ -94,14 +94,21 @@ of the SCHC layer, MSF and the SCHC-aware scheduler.
 
 ## Key Findings (Phase 3)
 
-200 Cooja runs (10-30 nodes, lossy channel, 10 seeds, 95 % CI):
+320 Cooja runs (10-30 nodes, lossy channel). Results use 18 seeds (8 for 10 nodes and for telemetry
+only) that were not used for tuning:
 
-- Compared with RFC 9033 MSF, SCHC-aware allocation cuts mean bulk latency by 46-79 % for 2-16 %
-  more radio time. Delivery is not significantly different.
-- Compared with Orchestra tuned for delivery (7-slot period), it uses 69-77 % less radio time, but its
+- Compared with RFC 9033 MSF, SCHC-aware allocation cuts mean bulk latency by 48-79 %, with a 3-7 %
+  higher mean duty cycle.
+- Mean delivery is higher than with MSF, but the primary significance test does not confirm it. A paired
+  test does for burst-heavy traffic (+9 to +10 points).
+- Compared with Orchestra tuned for delivery (7-slot period), it uses 68-74 % less radio time, but its
   latency is several times higher. Orchestra is the better choice if energy does not matter and
   the network is small.
 - With telemetry only, it behaves exactly like MSF: no fragments, no extra cells.
+
+**Seed Independence & Tuning Bias Elimination:** seeds 1-2 shared topologies with the tuning runs and are
+excluded. Seeds 11-20 were run with frozen code. Details are in
+[`docs/results_phase3.md`](docs/results_phase3.md).
 
 ![Latency](analysis/figures/fig2_latency.png)
 
@@ -131,7 +138,7 @@ schc-aware-tsch/
   simulations (Orchestra, 6P/sf-simple) and architecture design.
 - [x] Phase 2: SCHC layer, RFC 9033 MSF, SCHC-aware scheduler, unit tests and
   3-scheduler Cooja smoke validation. Results are in `docs/architecture.md`, Section 6.3.
-- [x] Phase 3: Relay slot collision fix, 200-run multi-seed evaluation and statistical analysis.
+- [x] Phase 3: Relay slot collision fix, 320-run multi-seed evaluation and statistical analysis.
   Results are in [`docs/results_phase3.md`](docs/results_phase3.md).
 - [ ] Phase 4: Paper / final report.
 

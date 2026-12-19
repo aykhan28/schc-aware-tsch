@@ -45,7 +45,6 @@ VARIANTS = {
     "schc_aware": ("schc_aware", ""),
 }
 SCHEDULERS = tuple(VARIANTS)
-SEEDS = range(1, 11)
 DURATION_S = 1800
 SUCCESS_RATIO_RX = 0.85
 
@@ -56,6 +55,10 @@ PROFILES = {
     "burst": {"telem_s": 60, "bulk_s": 40},
 }
 SCENARIOS = ((10, "mixed"), (20, "mixed"), (30, "mixed"), (20, "telemetry"), (20, "burst"))
+# Seeds 1-10 cover every scenario. Seeds 11-20 were added later, with frozen
+# sources, for the scenarios whose results vary most between topologies.
+SEEDS = range(1, 21)
+EXTENDED = ((20, "mixed"), (30, "mixed"), (20, "burst"))
 
 SMOKE_NODES = [(0, 0), (40, 0), (0, 40), (80, 0), (40, 40), (0, 80)]
 SMOKE_DURATION_S = 600
@@ -200,7 +203,7 @@ def plan(smoke):
                 for p in SMOKE_PROFILES for s in SCHEDULERS]
     runs = []
     for seed in SEEDS:  # seed-major order: every prefix of the matrix is balanced
-        for n, profile in SCENARIOS:
+        for n, profile in SCENARIOS if seed <= 10 else EXTENDED:
             for s in SCHEDULERS:
                 name = f"n{n}_{profile}_{s}_s{seed:02d}"
                 runs.append((name, s, profile, topology.generate(n, seed), seed, DURATION_S,
