@@ -17,3 +17,6 @@ third_party/
 .venv/
 __pycache__/
 *.pyc
+
+# --- Local-only Turkish manuscript draft (repository content stays English) ---
+paper_tr/
